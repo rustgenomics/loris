@@ -4,7 +4,7 @@
 
 **Single-pass, zero-BAM genomic profiling directly from bulk RNA-seq FASTQs.**
 
-Loris is written in safe Rust (`#![forbid(unsafe_code)]`, zero direct `memmap2`) on top of [Langur](https://github.com/koensci/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/koensci/genomics-rs). It replaces multi-tool `STAR` + `GATK` + `Arriba` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines with one streaming pass—profiling 32.0M `2×150 bp` PE `GM12878` pairs in **`35.47 s`** at `-t 12` (`1.79×` faster, `−116 MB` dirty RSS vs. pre-v0.3.0 baseline), ~14–18 s per 10M pairs jointly with Langur `quant` + `--xeno-filter` at `-t 16`, `~1.34–1.65 GB` dirty footprint (`2.9–3.5 GB` RSS incl. mmap), and **0 GB intermediate BAMs**—with direct stdin piping from `sracha`.
+Loris is written in safe Rust (`#![forbid(unsafe_code)]`, zero direct `memmap2`) on top of [Langur](https://github.com/rustgenomics/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/rustgenomics/genomics-rs). It replaces multi-tool `STAR` + `GATK` + `Arriba` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines with one streaming pass—profiling 32.0M `2×150 bp` PE `GM12878` pairs in **`35.47 s`** at `-t 12` (`1.79×` faster, `−116 MB` dirty RSS vs. pre-v0.3.0 baseline), ~14–18 s per 10M pairs jointly with Langur `quant` + `--xeno-filter` at `-t 16`, `~1.34–1.65 GB` dirty footprint (`2.9–3.5 GB` RSS incl. mmap), and **0 GB intermediate BAMs**—with direct stdin piping from `sracha`.
 
 <br clear="right" />
 
@@ -19,11 +19,11 @@ cargo install loris
 ```
 
 ### Prebuilt Binaries
-Download standalone Linux and macOS archives (`x86_64`, `aarch64`) from [GitHub Releases](https://github.com/koensci/loris/releases).
+Download standalone Linux and macOS archives (`x86_64`, `aarch64`) from [GitHub Releases](https://github.com/rustgenomics/loris/releases).
 
 ### From Source
 ```bash
-git clone https://github.com/koensci/loris.git
+git clone https://github.com/rustgenomics/loris.git
 cd loris
 cargo build --release
 ./target/release/loris --help
@@ -250,4 +250,4 @@ ln -s "$(pwd)/.agents/skills/loris" ~/.gemini/config/skills/loris
 
 ## License
 
-MIT License — see [LICENSE](https://github.com/koensci/loris/blob/main/LICENSE). Built on [`langur-core`](https://github.com/koensci/langur) and [`genomics-rs`](https://github.com/koensci/genomics-rs) (MIT).
+MIT License — see [LICENSE](https://github.com/rustgenomics/loris/blob/main/LICENSE). Built on [`langur-core`](https://github.com/rustgenomics/langur) and [`genomics-rs`](https://github.com/rustgenomics/genomics-rs) (MIT).
