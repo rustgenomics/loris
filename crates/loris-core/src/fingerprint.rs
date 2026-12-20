@@ -279,7 +279,7 @@ pub fn fingerprint_sample<A: AlleleObsStore>(
 }
 
 /// Authenticate a sample against the lazy-loaded built-in GRCh38 DepMap/CCLE panel
-/// (`2,000` SNPs × `1,067` cell lines: 1,042 DepMap + 15 workhorse + 10 Ewing sarcoma lines).
+/// (`4,000` SNPs × `1,067` cell lines: 1,042 DepMap + 15 workhorse + 10 Ewing sarcoma lines).
 pub fn fingerprint_sample_builtin<A: AlleleObsStore>(
     idx: &MmapIndex,
     profile: &ProfileResult<A>,

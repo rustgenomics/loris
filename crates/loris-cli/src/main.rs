@@ -730,8 +730,8 @@ struct AseCnvTailSummary {
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum BuiltinQcMode {
-    /// When `-d`/`--db` is omitted, automatically run built-in GRCh38 DepMap (2,000 SNPs × 1,067
-    /// cell lines) + built-in 8 *Mycoplasma* / 6 virus / 17 PerturbAtlas vector cassette QC.
+    /// When `-d`/`--db` is omitted, automatically run built-in GRCh38 DepMap (4,000 SNPs × 1,067
+    /// cell lines) + built-in 35 microbial/viral/cross-species taxa / 17 PerturbAtlas vector cassettes.
     AutoBuiltin,
     /// Skip built-in DepMap FP and microbial/vector screening when `-d`/`--db` is omitted (`--no-qc`).
     Disabled,

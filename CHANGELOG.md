@@ -4,6 +4,11 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-20
+
+### Changed
+- Upgraded to `genomics-core` / `genomics-qc` / `genomics-anno` `0.3.1` (expanded built-in GRCh38 DepMap/CCLE fingerprint panel to `4,000` SNPs × `1,067` cell lines, expanded built-in microbial/viral/cross-species screen to `35` taxa + `17` PerturbAtlas vector cassettes with `SV40`/`Ad5` reported under `Immortalization_Vector`, and hardened shallow-chromatin `cohort-qc` kinship) and `langur-core` `1.8.2` (`default-features = false`).
+
 ## [0.4.1] - 2026-12-19
 
 ### Changed
