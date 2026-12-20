@@ -19,7 +19,7 @@ description: >-
 
 # Loris Zero-BAM RNA-seq Genomic Profiling Workflow
 
-**Loris** (`v0.4.3`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/rustgenomics/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/rustgenomics/genomics-rs). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling, gene fusions, WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC (plus instant zero-index `loris qc`), optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and paired Case-vs-Control `compare` across 9 subcommands:
+**Loris** (`v0.4.4`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/rustgenomics/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/rustgenomics/genomics-rs). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling, gene fusions, WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC (plus instant zero-index `loris qc`), optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and paired Case-vs-Control `compare` across 9 subcommands:
 
 `index` · `inspect-index` · `build-db` · `inspect-db` · `build-xeno` · `profile` · `qc` · `cohort-qc` · `compare`
 
@@ -108,7 +108,7 @@ loris build-xeno -t 16 \
 ### Zero-Setup Default (Built-In Forensic QC Enabled Automatically)
 
 When `-d`/`--db` is omitted and `--no-qc` is not set, `loris profile` automatically runs lazy-loaded built-in QC (`genomics-qc`):
-- **GRCh38 DepMap/CCLE cell-line authentication** (`4,000` SNPs × `1,067` cell lines: 1,042 DepMap + 15 workhorse + 10 Ewing sarcoma lines, 2-line mixture deconvolution, reference-free contamination `Contam_Alpha`, SAMv1 BGZF `.fp_sites.tsv.gz`, `.fingerprint.tsv`; cleanly 0 active sites on non-human genomes).
+- **GRCh38 DepMap/CCLE cell-line authentication** (`8,000` SNPs × `1,069` cell lines: 1,042 DepMap + 15 workhorse + 10 Ewing sarcoma + 2 iPSC lines `WTC11`/`GM23338`, 2-line mixture deconvolution, reference-free contamination `Contam_Alpha`, SAMv1 BGZF `.fp_sites.tsv.gz`, `.fingerprint.tsv`; cleanly 0 active sites on non-human genomes).
 - **Unmapped-read contamination screen:** `35` microbial/viral/cross-species taxa (`SV40` and `Ad5` separated into `#Immortalization_Vector_Hits`) + `17` PerturbAtlas engineering/selection vector cassettes → `.microbial.tsv` and populated `.qc.tsv`.
 - Pass `--no-qc` (without `-d`) to disable built-in DepMap + microbial/vector QC completely.
 

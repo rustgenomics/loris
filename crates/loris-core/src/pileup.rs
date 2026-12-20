@@ -1251,7 +1251,7 @@ impl TrackedSiteIndex {
         }
     }
 
-    /// Map the lazy-loaded built-in GRCh38 DepMap/CCLE 4,000-SNP panel onto `.lidx` CSG coordinates.
+    /// Map the lazy-loaded built-in GRCh38 DepMap/CCLE 8,000-SNP panel onto `.lidx` CSG coordinates.
     pub fn build_from_builtin_depmap(idx: &MmapIndex) -> Self {
         Self::build_from_owned_panel(idx, genomics_qc::fingerprint::builtin_depmap_panel())
     }

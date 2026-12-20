@@ -4,6 +4,11 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-20
+
+### Changed
+- Upgraded to `genomics-core` / `genomics-qc` / `genomics-anno` `0.4.0` (expanded built-in GRCh38 DepMap/CCLE fingerprint panel to `8,000` SNPs × `1,069` cell lines adding canonical iPSC lines `WTC11` and `GM23338`/`PGP1`, accelerated HWE-marginalized 2-line mixture solver, lossless grey-zone `.fp_sites.tsv.gz`, unified `Contam_Status`, and fast streaming cohort kinship/clustering) and `langur-core` `1.8.4` (`default-features = false`).
+
 ## [0.4.3] - 2026-12-20
 
 ### Changed

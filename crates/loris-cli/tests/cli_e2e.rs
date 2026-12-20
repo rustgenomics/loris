@@ -1111,7 +1111,7 @@ fn cli_profile_builtin_qc_default_determinism_and_no_qc_opt_out() {
     };
     assert_eq!(col("Sample"), "BUILTIN_TEST");
     assert_eq!(col("FP_Status"), "Insufficient_Coverage");
-    assert_eq!(col("FP_Sites_Covered"), "0/4000");
+    assert_eq!(col("FP_Sites_Covered"), "0/8000");
     assert_eq!(col("Mycoplasma_Status"), "Clean");
     assert!(
         col("Vector_Hits").contains(cassette_name),
