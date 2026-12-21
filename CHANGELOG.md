@@ -4,6 +4,13 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5] - 2026-12-21
+
+### Performance & Changed
+- Eliminated hidden CSG-WASP allele-flip re-alignment on built-in QC-only FP SNPs (`TrackedSiteIndex::build_from_owned_panel`), cutting `-d`-free streaming `+QC` overhead down to `~+2.3%` on 10M PE while preserving full CSG-WASP ASE under `-d <.gann>` and ensuring exact `--no-qc` parity on panel-free ASE/cis counts.
+- Overlapped built-in DepMap panel decompression and microbial/viral/vector Bloom initialization directly with `MmapIndex::open` CRC32 verification during `loris profile` startup.
+- Upgraded to `langur-core` `1.8.5` (`default-features = false`, `psi.rs` clamp fix) and `genomics-core` / `genomics-qc` / `genomics-anno` `0.4.2`.
+
 ## [0.4.4] - 2026-12-20
 
 ### Changed

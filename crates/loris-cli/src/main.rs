@@ -1928,28 +1928,45 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(ref fa) = genome_fasta {
                 verify_readable_file(fa)?;
             }
-            let (idx_res, (ann_res, xeno_res)) = rayon::join(
+            let builtin_qc = if no_qc {
+                BuiltinQcMode::Disabled
+            } else {
+                BuiltinQcMode::AutoBuiltin
+            };
+            let use_builtin_qc = db.is_none() && builtin_qc == BuiltinQcMode::AutoBuiltin;
+            let (idx_res, (ann_res, (xeno_res, builtin_micro_opt))) = rayon::join(
                 || MmapIndex::open(&index),
                 || {
                     rayon::join(
                         || db.as_ref().map(|p| MmapAnn::open(p)).transpose(),
                         || {
-                            xeno_filter
-                                .as_ref()
-                                .map(|xp| XenoFilterIndex::open(xp).map(Arc::new))
-                                .transpose()
+                            rayon::join(
+                                || {
+                                    xeno_filter
+                                        .as_ref()
+                                        .map(|xp| XenoFilterIndex::open(xp).map(Arc::new))
+                                        .transpose()
+                                },
+                                || {
+                                    if use_builtin_qc {
+                                        let (_, ms) = rayon::join(
+                                            || {
+                                                let _ = builtin_depmap_panel();
+                                            },
+                                            MicrobialScreenIndex::from_builtin,
+                                        );
+                                        Some(ms)
+                                    } else {
+                                        None
+                                    }
+                                },
+                            )
                         },
                     )
                 },
             );
             let idx = idx_res?;
             let ann_opt = ann_res?;
-            let builtin_qc = if no_qc {
-                BuiltinQcMode::Disabled
-            } else {
-                BuiltinQcMode::AutoBuiltin
-            };
-            let use_builtin_qc = ann_opt.is_none() && builtin_qc == BuiltinQcMode::AutoBuiltin;
             let (decoy_mask, (bind_tracked_res, microbial_screen)) = rayon::join(
                 || DecoyNodeMask::build(&idx),
                 || {
@@ -1968,8 +1985,8 @@ fn run(cli: Cli) -> Result<()> {
                         || {
                             if let Some(ref ann) = ann_opt {
                                 MicrobialScreenIndex::from_ann(Some(ann))
-                            } else if use_builtin_qc {
-                                MicrobialScreenIndex::from_builtin()
+                            } else if let Some(ms) = builtin_micro_opt {
+                                ms
                             } else {
                                 MicrobialScreenIndex::empty()
                             }

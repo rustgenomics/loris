@@ -23,7 +23,7 @@ genomics-anno.workspace = true
 genomics-core.workspace = true
 genomics-qc.workspace = true
 langur-core.workspace = true
-loris-core = { version = "0.4.4", path = "../loris-core" }
+loris-core = { version = "0.4.5", path = "../loris-core" }
 rayon.workspace = true
 rustc-hash.workspace = true
 

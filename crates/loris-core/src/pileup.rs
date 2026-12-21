@@ -1178,6 +1178,11 @@ impl TrackedSiteIndex {
     /// [`genomics_qc::fingerprint::builtin_depmap_panel`]) onto all covering `.lidx` genes' CSG
     /// coordinates. Cleanly produces 0 mapped sites on non-human or synthetic genomes whose
     /// chromosomes/coordinates do not overlap the panel.
+    ///
+    /// Note: intentionally leaves `wasp_per_gene` / `wasp_meta` empty (matching
+    /// [`TrackedSiteIndex::empty`]) because built-in forensic QC only reads `fp_counts` and must
+    /// not trigger CSG-WASP allele-flip re-alignment on housekeeping FP SNPs when `-d <.gann>` is
+    /// omitted.
     pub fn build_from_owned_panel(
         idx: &MmapIndex,
         panel: &genomics_qc::fingerprint::OwnedFpPanel,
@@ -1192,9 +1197,6 @@ impl TrackedSiteIndex {
 
         let n_genes = idx.genes().len();
         let mut per_gene: Vec<Vec<GeneTrackedSite>> = vec![Vec::new(); n_genes];
-        let mut wasp_per_gene: Vec<Vec<GeneWaspSite>> = vec![Vec::new(); n_genes];
-        let mut wasp_meta: Vec<(u64, u8, u8)> = Vec::new();
-        let mut seen_wasp: FxHashSet<(u64, u8)> = FxHashSet::default();
         let fp_snps = panel.fp_snps();
         let mut mapped_count = 0usize;
 
@@ -1215,37 +1217,17 @@ impl TrackedSiteIndex {
                 &mut per_gene,
             ) {
                 mapped_count += 1;
-                if let Some(alt_2b) = encode_base_2bit(alt_b) {
-                    let gkey = pack_genomic_key(lidx_cid, fp.pos);
-                    if seen_wasp.insert((gkey, alt_2b)) {
-                        let widx = wasp_meta.len() as u32;
-                        if Self::map_wasp_site_into_per_gene(
-                            idx,
-                            lidx_cid,
-                            fp.pos,
-                            widx,
-                            ref_b,
-                            alt_b,
-                            &mut wasp_per_gene,
-                        ) {
-                            wasp_meta.push((gkey, ref_b, alt_2b));
-                        }
-                    }
-                }
             }
         }
 
         for list in &mut per_gene {
             list.sort_unstable_by_key(|s| (s.csg_off, s.fp_idx));
         }
-        for list in &mut wasp_per_gene {
-            list.sort_unstable_by_key(|s| (s.csg_off, s.wasp_idx));
-        }
 
         Self {
             per_gene,
-            wasp_per_gene,
-            wasp_meta,
+            wasp_per_gene: Vec::new(),
+            wasp_meta: Vec::new(),
             num_fp_snps: fp_snps.len(),
             num_mapped_fp_snps: mapped_count,
         }
