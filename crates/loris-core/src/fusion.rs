@@ -2200,7 +2200,8 @@ fn has_breakpoint_window_homology(
 /// `gene_a` + `up to 50 bp` downstream of `csg_b` in `gene_b`, in 5'→3' fusion transcript sense)
 /// and score it against `langur_core`'s spliced CSG aligner.
 ///
-/// Returns `true` if either `gene_a` OR `gene_b` alone explains the full chimeric probe across
+/// Returns `true` if ANY single annotated gene in `.lidx` (`gene_a`, `gene_b`, or a 3rd annotated
+/// readthrough / paralog / processed-pseudogene `gene_c`) explains the full chimeric probe across
 /// exons (including across skipped cassette exons that defeat flat linear DP), with `<= 6 bp`
 /// clips on both ends, `>= 88%` probe coverage, and `>= 85%` sequence identity.
 fn chimeric_probe_maps_to_single_gene(
@@ -2267,9 +2268,6 @@ fn chimeric_probe_maps_to_single_gene(
         return false;
     };
     for aln in &alns {
-        if aln.gene_id != ga && aln.gene_id != gb {
-            continue;
-        }
         let sl = aln.soft_left as usize;
         let sr = aln.soft_right as usize;
         if sl > 6 || sr > 6 {
@@ -3522,6 +3520,145 @@ cm2\tsim\texon\t101\t1100\t.\t-\t.\tgene_id \"GM2\"; transcript_id \"TM2\"; gene
             let _ = count_shared_17mers_fast(&a, oob, &b, oob, HOMOLOGY_HALF_WIN, &mut scratch);
             let _ = has_breakpoint_window_homology(&a, oob, &b, oob, true, 2, &mut scratch);
             let _ = has_breakpoint_window_homology(&a, oob, &b, oob, false, 2, &mut scratch);
+        }
+    }
+
+    #[test]
+    fn layer2_suppresses_third_gene_readthrough_or_paralog_while_true_fusions_pass() {
+        let dir = tempdir().unwrap();
+        let mut contigs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut gtf = String::new();
+        let mut add_gene = |name: &str, seq: Vec<u8>| -> u32 {
+            let id = contigs.len() as u32;
+            let cname = format!("c{id}");
+            gtf.push_str(&format!(
+                "{cname}\tsim\texon\t201\t800\t.\t+\t.\tgene_id \"G{id}\"; transcript_id \"T{id}\"; gene_name \"{name}\";\n\
+                 {cname}\tsim\texon\t1001\t1600\t.\t+\t.\tgene_id \"G{id}\"; transcript_id \"T{id}\"; gene_name \"{name}\";\n"
+            ));
+            contigs.push((cname, seq));
+            id
+        };
+
+        // Two unrelated genes GENE_A and GENE_B on separate chromosomes (0% mutual homology),
+        // plus a 3rd annotated readthrough / processed-paralog gene GENE_C that spans the exact
+        // 5' Exon 1 of GENE_A concatenated to 3' Exon 2 of GENE_B (with 94% identity across the
+        // junction so Layer 2 catches it via GENE_C while Layer 1 sees 0% A-vs-B homology!).
+        let seq_a = syn_dna(0xF101, 2000);
+        let seq_b = syn_dna(0xF102, 2000);
+        let mut seq_c = syn_dna(0xF103, 2000);
+        let mut rt_ex1 = seq_a[200..800].to_vec();
+        let mut rt_ex2 = seq_b[1000..1600].to_vec();
+        for i in (10..rt_ex1.len()).step_by(20) {
+            rt_ex1[i] = alt_base(rt_ex1[i]); // 95% id to A
+        }
+        for i in (10..rt_ex2.len()).step_by(20) {
+            rt_ex2[i] = alt_base(rt_ex2[i]); // 95% id to B
+        }
+        seq_c[200..800].copy_from_slice(&rt_ex1);
+        seq_c[1000..1600].copy_from_slice(&rt_ex2);
+
+        let ga = add_gene("GENE_A", seq_a);
+        let gb = add_gene("GENE_B", seq_b);
+        let _gc = add_gene("READTHROUGH_C", seq_c);
+
+        // Also include all 6 canonical true fusions (must still PASS!)
+        let g_runx1 = add_gene("RUNX1", syn_dna(0xF201, 2000));
+        let g_runx1t1 = add_gene("RUNX1T1", syn_dna(0xF202, 2000));
+        let g_bcr = add_gene("BCR", syn_dna(0xF203, 2000));
+        let g_abl1 = add_gene("ABL1", syn_dna(0xF204, 2000));
+        let g_eml4 = add_gene("EML4", syn_dna(0xF205, 2000));
+        let g_alk = add_gene("ALK", syn_dna(0xF206, 2000));
+        let g_fgfr1op = add_gene("FGFR1OP", syn_dna(0xF207, 2000));
+        let g_fgfr1 = add_gene("FGFR1", syn_dna(0xF208, 2000));
+        let g_nup98 = add_gene("NUP98", syn_dna(0xF209, 2000));
+        let g_nup214 = add_gene("NUP214", syn_dna(0xF20A, 2000));
+        let seq_tmprss2 = syn_dna(0xF20B, 2000);
+        let mut seq_erg = syn_dna(0xF20C, 2000);
+        seq_erg[1000..1008].copy_from_slice(&seq_tmprss2[792..800]); // 8 bp microhomology
+        let g_tmprss2 = add_gene("TMPRSS2", seq_tmprss2);
+        let g_erg = add_gene("ERG", seq_erg);
+
+        let ann = load_gtf_reader(BufReader::new(Cursor::new(gtf.as_bytes())), &GtfOptions::default())
+            .unwrap();
+        let idx_path = dir.path().join("layer2_third_gene.lidx");
+        let refs: Vec<(&str, &[u8])> = contigs.iter().map(|(n, s)| (n.as_str(), s.as_slice())).collect();
+        build_index_from_memory(
+            &refs,
+            &ann,
+            &idx_path,
+            &IndexBuildConfig {
+                minimizer_k: 13,
+                minimizer_w: 5,
+                decoy_mode: DecoyMode::None,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let idx = MmapIndex::open(&idx_path).unwrap();
+
+        let mut scratch = FusionHomologyScratch::new();
+        assert!(
+            !has_breakpoint_window_homology(
+                idx.gene_seq(ga),
+                599,
+                idx.gene_seq(gb),
+                600,
+                true,
+                FusionConfig::default().max_shared_17mers,
+                &mut scratch
+            ),
+            "GENE_A and GENE_B share 0% direct homology so Layer 1 must return false"
+        );
+        assert!(
+            chimeric_probe_maps_to_single_gene(&idx, ga, 599, gb, 600, &mut scratch),
+            "Layer 2 must suppress GENE_A::GENE_B because 3rd gene READTHROUGH_C explains the full chimeric probe"
+        );
+
+        let tps = [
+            ("RUNX1", "RUNX1T1", g_runx1, g_runx1t1),
+            ("BCR", "ABL1", g_bcr, g_abl1),
+            ("EML4", "ALK", g_eml4, g_alk),
+            ("FGFR1OP", "FGFR1", g_fgfr1op, g_fgfr1),
+            ("NUP98", "NUP214", g_nup98, g_nup214),
+            ("TMPRSS2", "ERG", g_tmprss2, g_erg),
+        ];
+        let mut acc = FusionAccum::default();
+        acc.splits.insert(
+            FusionSplitKey {
+                gene_a: ga,
+                gene_b: gb,
+                bp_a: 800,
+                bp_b: 1001,
+            },
+            mk_split_obs(599, 600),
+        );
+        for &(_, _, a, b) in &tps {
+            acc.splits.insert(
+                FusionSplitKey {
+                    gene_a: a,
+                    gene_b: b,
+                    bp_a: 800,
+                    bp_b: 1001,
+                },
+                mk_split_obs(599, 600),
+            );
+        }
+
+        let calls = call_fusions(&idx, &acc, None, &FusionConfig::default());
+        let ab = calls
+            .iter()
+            .find(|c| c.gene_5p == "GENE_A" && c.gene_3p == "GENE_B")
+            .expect("GENE_A::GENE_B present");
+        assert!(
+            !ab.is_pass() && ab.filters.contains(&"HOMOLOGOUS_PARTNERS"),
+            "3rd-gene readthrough/paralog explanation MUST filter GENE_A::GENE_B as HOMOLOGOUS_PARTNERS, got: {ab:?}"
+        );
+        for &(na, nb, _, _) in &tps {
+            let c = calls
+                .iter()
+                .find(|c| c.gene_5p == na && c.gene_3p == nb)
+                .unwrap_or_else(|| panic!("missing TP {na}::{nb}"));
+            assert!(c.is_pass(), "canonical TP {na}::{nb} MUST PASS, got: {c:?}");
         }
     }
 }

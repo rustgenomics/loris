@@ -4,6 +4,12 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-22
+
+### Improved & Docs
+- **Layer 2 3rd-Gene Readthrough / Paralog Fusion Suppression (`fusion.rs`):** Removed the `ga`/`gb`-only restriction in `chimeric_probe_maps_to_single_gene` so **any** single annotated gene `C` in `.lidx` (such as an annotated readthrough gene or third paralog/processed pseudogene) explaining the full `~100 bp` synthesized chimeric junction probe (`soft_left <= 6`, `soft_right <= 6`, `>= 88%` coverage, `>= 85%` identity) suppresses the false `A::B` candidate as `HOMOLOGOUS_PARTNERS`, while preserving all 6 canonical oncogenic fusions (`RUNX1::RUNX1T1`, `BCR::ABL1`, `EML4::ALK`, `FGFR1OP::FGFR1`, `NUP98::NUP214`, `TMPRSS2::ERG`).
+- **Documentation & Skill Sync:** Synced `README.md` and `.agents/skills/loris/SKILL.md` to `v0.5.1` (`genomics-qc 0.4.5`, multi-wave `--emit-langur-quant` parity, heterozygous splice-flank & left-normalized ITD calling, two-layer sequence-homology fusion paralog filter including 3rd-gene suppression, `build-db --gtf`, and `sracha --split interleaved -Z` pipe example).
+
 ## [0.5.0] - 2026-12-22
 
 ### Added & Improved

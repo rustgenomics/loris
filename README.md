@@ -33,13 +33,13 @@ cargo build --release
 
 ## Capabilities
 
-- **Expressed SNVs, Indels & Long ITDs** — Decoy- and paralog-gated pileup with banded Gotoh indel realignment (`±48 bp`, left-normalized), soft-clip consensus rescue for `24–180 bp` ITDs (`FLT3-ITD`) and `±20 bp` canonical splice-flank mutations, Beta-Binomial `QUAL`, ORF/HGVS and 50-nt EJC NMD/`NMD_Escape` annotation (VCF 4.2, 0 `bcftools` warnings), and optional `--normal`, `--pon`, and cross-species/PDX (`--filter-xspecies`, `--xeno-filter`) filtering.
-- **Allele-Specific Expression (ASE)** — CSG-native WASP allele-flip verification paired with sample-calibrated Beta-Binomial SNP- and gene-level testing, with built-in biological monoallelic masking (`Imprinted`, `HLA`, `Ig_TCR`).
-- **Arm-Level CNV, `cnLOH` & Focal Amplicons** — 7-state joint Log2-TPM and BAF HMM (`HomDel` through `Amp_High` and `cnLOH`) with matched-normal, cohort-median, or tumor-only baselines plus multi-gene focal oncogene amplicon calling.
-- **Cis-Linked Splice-Altering Variants (ASTS)** — Single-pass phased `allele × splice-junction` testing on shared flanking exons using distance-matched fragment reach histograms and exact 2×2 Fisher's test with BH FDR.
-- **Zero-BAM Gene Fusions** — Discordant spanning mate pairs and exon-boundary split reads screened with paralog-homology, pseudogene, cis-readthrough, and immune/ribosomal guards plus ORF reading-frame annotation.
-- **Paired Case vs. Control (`loris compare`)** — Verifies same-donor identity (tolerant of high somatic LOH) and calls acquired, expanded, and lost variants alongside acquired arm-level LOH, control-anchored CNV/amplicons, differential ASE, and differential gene expression.
-- **Zero-Setup Forensic & Contamination QC** — Runs automatically by default in `loris profile` using an embedded GRCh38 DepMap/CCLE panel (`8,000` SNPs × `1,069` cell lines: 1,042 DepMap + 15 workhorse + 10 Ewing sarcoma + 2 canonical iPSC lines `WTC11`/`GM23338`, 2-line mixture deconvolution, native pure-Rust reference-free contamination MLE analogous to the sequence-only likelihood model of VerifyBamID with no BAM or external dependency), genetic sex QC (`chrY`, `XIST`, non-PAR `chrX`), and unmapped-read screening for `35` microbial/viral/cross-species taxa (`SV40` and `Ad5` reported separately as immortalization vectors) and `17` PerturbAtlas vector cassettes (`--no-qc` opts out; `-d <.gann>` overrides with full gnomAD, ClinVar, REDIportal, splice-flank, and PDX/cross-species tracks).
+- **Expressed SNVs, Indels & Long ITDs** — Decoy- and paralog-gated pileup (including gap-margin-trimmed CIGAR-`M` extraction around cis-indels) with banded Gotoh indel realignment (`±48 bp`, left-normalized), soft-clip rescue for left-normalized `24–180 bp` ITDs (`FLT3-ITD`, both strands) and heterozygous `25–100%` VAF `±20 bp` canonical splice-flank mutations (`u32` clip votes, protected canonical `±1–2 bp` GT/AG drivers), `GnomadIndels` tagging, Beta-Binomial `QUAL`, ORF/HGVS and 50-nt EJC NMD/`NMD_Escape` annotation (VCF 4.2, 0 `bcftools` warnings), and optional `--normal`, `--pon`, and cross-species/PDX (`--filter-xspecies`, `--xeno-filter`) filtering.
+- **Allele-Specific Expression (ASE)** — Single-pass CSG-WASP allele-flip verification paired with sample-calibrated Beta-Binomial SNP-level and Simes gene-level testing, with built-in biological monoallelic masking (`Imprinted`, `HLA`, `Ig_TCR`).
+- **Arm-Level CNV, `cnLOH` & Focal Amplicons** — 7-state joint Log2-TPM and BAF HMM (`HomDel` through `Amp_High` and `cnLOH`) with matched-normal, cohort-median, or tumor-only baselines plus sex-aware `chrX` (`AR`) and multi-gene focal oncogene amplicon calling.
+- **Cis-Linked Splice-Altering Variants (ASTS)** — Single-pass phased `allele × splice-junction` testing on shared flanking exons using matched PCR-capped `cis_ref`/`cis_alt` counts and overdispersed Beta-Binomial testing with BH FDR.
+- **Zero-BAM Gene Fusions** — Discordant spanning mate pairs, exon-boundary split reads, and multi-exon spliced-skipping fallback screened with a **two-layer sequence-homology paralog filter** (Layer 1: single-pass canonical codon-wobble spaced-seed + banded local Smith-Waterman with low-complexity/`N`-base guards and causal `±150 bp` split flanks; Layer 2: synthesized `±50 bp` chimeric probe scored via `langur-core`'s spliced CSG aligner covering parent and 3rd-gene readthrough/paralog suppression), an index-verified `P<digits>` pseudogene guard, cis-readthrough, and immune/ribosomal filters plus ORF reading-frame annotation.
+- **Paired Case vs. Control (`loris compare`)** — Symmetric Case-vs-Control calling that verifies same-donor identity (tolerant of high somatic LOH) and calls acquired, expanded, and lost variants alongside acquired arm-level LOH, control-anchored CNV/amplicons, differential ASE, and differential gene expression.
+- **Zero-Setup Forensic & Contamination QC** — Runs automatically by default in `loris profile` (`genomics-qc 0.4.5`, ~2.3% streaming overhead) using an embedded GRCh38 DepMap/CCLE panel (`8,000` SNPs × `1,069` cell lines: 1,042 DepMap + 15 workhorse + 10 Ewing sarcoma + 2 canonical iPSC lines `WTC11`/`GM23338`, 2-line mixture deconvolution, native pure-Rust reference-free contamination MLE analogous to the sequence-only likelihood model of VerifyBamID with no BAM or external dependency), genetic sex QC (`chrY`, `XIST`, non-PAR `chrX`), and unmapped-read screening for `35` microbial/viral/cross-species taxa (`SV40` and `Ad5` reported separately as immortalization vectors) and `17` PerturbAtlas vector cassettes (`--no-qc` opts out; `-d <.gann>` overrides with full gnomAD, ClinVar, REDIportal, splice-flank, and PDX/cross-species tracks).
 
 ---
 
@@ -128,8 +128,8 @@ sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progres
       -o results/RUN \
       --emit-langur-quant results/RUN_langur
 
-# Single-end:
-sracha fastq RUN.sra --split split-spot --qual-defline '+' -t 2 -Z --no-progress \
+# Single-end (still pass `--split interleaved -Z` on `sracha`, omitting `--interleaved` on `loris`):
+sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 2 -Z --no-progress \
   | loris -t 4 profile \
       -x grch38_v50_variant.lidx \
       -d genomics_grch38.gann \
@@ -139,7 +139,7 @@ sracha fastq RUN.sra --split split-spot --qual-defline '+' -t 2 -Z --no-progress
       -o results/RUN \
       --emit-langur-quant results/RUN_langur
 ```
-*(When `--emit-langur-quant` is set, 3'-UTR APA and 5'-hexamer/GC bias correction run ON by default matching `langur quant`; pass `--apa-bed <BED>` for curated PAS sites, or `--no-apa` / `--no-biascorrect` to disable.)*
+*(When `--emit-langur-quant` is set, 3'-UTR APA and 5'-hexamer/GC bias correction run ON by default with exact multi-wave SHA-256 parity across all 6 Langur outputs including `.map.gz` and `-t 1 == -t 4 == -t 8`; pass `--apa-bed <BED>` for curated PAS sites, or `--no-apa` / `--no-biascorrect` to disable.)*
 
 ### 3. Build an Optional `.gann v1` DB or `.xeno v1` Filter
 `build-db` compiles open-license plain or `.gz` tracks into a canonical `.gann v1` (`GENANN01`) database shared across `loris`, `spurfowl`, and `drongo` (legacy `.lann`/`.sann` DBs remain readable via `-d` and `inspect-db`):
@@ -147,6 +147,7 @@ sracha fastq RUN.sra --split split-spot --qual-defline '+' -t 2 -Z --no-progress
 loris build-db \
   -x grch38_v50_variant.lidx \
   --fasta GRCh38.primary_assembly.genome.fa.gz \
+  --gtf gencode.v50.basic.annotation.gtf.gz \
   --gnomad gnomad.exomes.v4.sites.tsv.gz \
   --rediportal REDIportal_GRCh38.tsv.gz \
   --clinvar clinvar_grch38.vcf.gz \
