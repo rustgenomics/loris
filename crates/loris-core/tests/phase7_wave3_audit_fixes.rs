@@ -829,8 +829,9 @@ fn wave3_lo_p1_1_and_p1_2_fusion_runx1_runx1t1_and_span_only_breakpoint() {
     let mut chr11 = clean_dna(11_001, 4000);
     let mut chr12 = clean_dna(12_001, 4000);
     let mut chr14 = clean_dna(14_001, 4000);
-    // True paralog pair ZNF33A (chr12) & ZNF33B (chr14) sharing a 25-bp homologous stretch (`shared_17 >= 1`)
-    chr14[1100..1125].copy_from_slice(&chr12[1100..1125]);
+    // True paralog pair ZNF33A (chr12) & ZNF33B (chr14) sharing a 60-bp homologous paralog stretch
+    // inside the causal breakpoint flank (`[1180..1240]`, 60–120 bp upstream of the exon-1 junction at 1300).
+    chr14[1180..1240].copy_from_slice(&chr12[1180..1240]);
 
     for c in [&mut chr21, &mut chr8, &mut chr10] {
         c[1300..1302].copy_from_slice(b"CT");

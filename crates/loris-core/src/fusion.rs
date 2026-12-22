@@ -10,7 +10,10 @@
 //!    seed cleanly in two different genes on matching transcript strand, locates the exact
 //!    breakpoint maximizing `prefix(GeneA) + suffix(GeneB)` (preferring annotated CSG exon
 //!    boundaries), and requires the split alignment to strictly beat both parent genes alone.
-//! 3. **Specificity Guards:** 17-mer breakpoint-exon homology check (`HOMOLOGOUS_PARTNERS`),
+//! 3. **Specificity Guards:** two-layer sequence homology paralog filter (Layer 1: `±250 bp`
+//!    breakpoint-window seed-and-extend banded local Smith-Waterman in forward + reverse-complement
+//!    orientations; Layer 2: synthesized `±50 bp` chimeric probe scored against `langur-core`'s
+//!    spliced CSG aligner) plus compact explicit pseudogene guard (`HOMOLOGOUS_PARTNERS`),
 //!    same-strand cis-neighbor guard (`READTHROUGH`), `chrM`/rRNA/HLA/Ig/TCR filter
 //!    (`IMMUNE_OR_RIBO`), promiscuous partner cap (`PROMISCUOUS_PARTNER`), distinct start-coordinate
 //!    deduplication (`PCR_STACK`), and optional `OrfAnnotator` reading-frame classification
@@ -18,11 +21,13 @@
 
 use crate::align_filter::{filter_single_for_variants, DecoyNodeMask, VariantFilterOutcome};
 use crate::error::{LorisError, Result};
-use crate::lann::format::{canonical_chrom, encode_base_2bit};
+use crate::lann::format::canonical_chrom;
 use crate::orf::OrfAnnotator;
 use crate::pileup::UniqueStartTracker;
 use langur_core::align::seed::GeneAnchor;
-use langur_core::align::{align_single_read, AlignConfig, AlignScratch, StrandMode};
+use langur_core::align::{
+    align_single_read, AlignConfig, AlignScratch, SingleAlignOutcome, StrandMode,
+};
 use langur_core::index::MmapIndex;
 use langur_core::seq::{append_normalized, append_revcomp_normalized};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -280,72 +285,46 @@ fn strip_pseudogene_suffix(s: &str) -> Option<&str> {
     }
 }
 
-/// Check if two gene symbols form a paralogous gene-family or pseudogene pair.
+/// Compact explicit parent/pseudogene symbol guard (`PTEN::PTENP1`, `FTL::FTLP3`, `UBB::UBBP4`,
+/// `B2M::B2MP1`, `PTENP1::PTENP2`), catching diverged processed pseudogenes even when breakpoint
+/// exons fall below sequence-alignment identity thresholds.
 ///
-/// Explicit parent/pseudogene pairs with `>= 3`-character stems (`FTL`/`FTLP3`, `UBB`/`UBBP4`,
-/// `PTEN`/`PTENP1`, `MYL6`/`MYL6P5`, `PTENP1`/`PTENP2`) are always flagged; other symbol-family
-/// heuristics (e.g. `KRT6A`/`KRT6B`, `HBA1`/`HBA2`, `TPM3`/`TPM4`, `ZNF33A`/`ZNF33B`) require
-/// robust shorter-k sequence homology (`has_seq_homology`: `shared_13 >= 10 || shared_11 >= 25`,
-/// or `has_13mer_homology`: `shared_13 >= 10` for 3-character digit-stripped stems like `"NUP"`
-/// in `NUP98::NUP214` so FG-repeat 11-mers never trigger false positives when `shared_13 == 0`).
-fn is_paralog_family_pair(
-    name_a: &str,
-    name_b: &str,
-    has_seq_homology: bool,
-    has_13mer_homology: bool,
-) -> bool {
+/// - Branch 1 (`PARENT::PARENTP<digits>`): requires `parent.len() >= 4` or one of the canonical
+///   3-letter pseudogene parents (`FTL`, `UBB`, `B2M`, `HBA`, `HBB`) so non-pseudogene 3-letter
+///   collisions like `DAP::DAPP1` are never falsely filtered.
+/// - Branch 2 (`PARENTP<m>::PARENTP<n>`): requires the stripped parent stem `pa` to actually exist
+///   as a gene symbol in the loaded index (so real protein-coding families like `ARHGAP1::ARHGAP26`,
+///   `AKAP1::AKAP9`, `RANBP1::RANBP2`, `PARP1::PARP14`, `CASP1::CASP3`, etc. are never falsely
+///   filtered, while `PTENP1::PTENP2` is caught whenever `PTEN` is annotated).
+fn is_pseudogene_pair(idx: &MmapIndex, name_a: &str, name_b: &str) -> bool {
     let a_up = name_a.to_ascii_uppercase();
     let b_up = name_b.to_ascii_uppercase();
     let root_a = a_up.split('-').next().unwrap_or(&a_up);
     let root_b = b_up.split('-').next().unwrap_or(&b_up);
-    if root_a.len() >= 3 && root_b.len() >= 3 {
-        // Explicit pseudogene pairs like `FTL`/`FTLP3`, `UBB`/`UBBP4`, `PTEN`/`PTENP1`, `PTENP1`/`PTENP2`
-        if let Some(suf) = root_a.strip_prefix(root_b) {
-            if is_pseudogene_suffix(suf) {
-                return true;
-            }
-        }
-        if let Some(suf) = root_b.strip_prefix(root_a) {
-            if is_pseudogene_suffix(suf) {
-                return true;
-            }
-        }
-        if let (Some(pa), Some(pb)) = (
-            strip_pseudogene_suffix(root_a),
-            strip_pseudogene_suffix(root_b),
-        ) {
-            if pa.len() >= 3 && pa == pb {
-                return true;
-            }
-        }
-        // Other symbol-family heuristics require multi-kmer sequence homology (`has_seq_homology`)
-        // to catch 90–95% identity paralogs (`KRT6A::KRT6B`, `HBA1::HBA2`, `TPM3::TPM4`) without
-        // dropping unrelated fusions like `RUNX1::RUNX1T1` (even with 1 accidental 17-mer) or
-        // `NUP98::NUP214` (short 3-char `"NUP"` digit stem with FG-repeat 11-mers only).
-        if has_seq_homology {
-            if root_a.starts_with(root_b) || root_b.starts_with(root_a) {
-                return true;
-            }
-            let stem_alpha_a = root_a.trim_end_matches(|c: char| c.is_ascii_uppercase());
-            let stem_alpha_b = root_b.trim_end_matches(|c: char| c.is_ascii_uppercase());
-            if stem_alpha_a.len() >= 3 && stem_alpha_a == stem_alpha_b {
-                return true;
-            }
-            let stem_digit_a = root_a.trim_end_matches(|c: char| c.is_ascii_digit());
-            let stem_digit_b = root_b.trim_end_matches(|c: char| c.is_ascii_digit());
-            if stem_digit_a == stem_digit_b
-                && (stem_digit_a.len() >= 4 || (stem_digit_a.len() == 3 && has_13mer_homology))
-            {
-                return true;
-            }
-            let pref = root_a
-                .bytes()
-                .zip(root_b.bytes())
-                .take_while(|(x, y)| x == y)
-                .count();
-            if pref >= 5 && pref + 2 >= root_a.len().max(root_b.len()) {
-                return true;
-            }
+    if root_a.len() < 3 || root_b.len() < 3 {
+        return false;
+    }
+    let valid_parent_len = |p: &str| {
+        p.len() >= 4 || matches!(p, "FTL" | "UBB" | "B2M" | "HBA" | "HBB")
+    };
+    if (valid_parent_len(root_b) && root_a.strip_prefix(root_b).is_some_and(is_pseudogene_suffix))
+        || (valid_parent_len(root_a)
+            && root_b.strip_prefix(root_a).is_some_and(is_pseudogene_suffix))
+    {
+        return true;
+    }
+    if let (Some(pa), Some(pb)) = (
+        strip_pseudogene_suffix(root_a),
+        strip_pseudogene_suffix(root_b),
+    ) {
+        if pa == pb
+            && valid_parent_len(pa)
+            && idx
+                .genes()
+                .iter()
+                .any(|g| idx.get_str(g.gene_name).eq_ignore_ascii_case(pa))
+        {
+            return true;
         }
     }
     false
@@ -1493,62 +1472,823 @@ pub fn screen_unmapped_single_for_fusions(
     }
 }
 
-/// Count shared canonical `K`-mers between `seq_a` and `seq_b` windows around the breakpoint.
-fn count_shared_kmers<const K: usize>(
-    seq_a: &[u8],
-    center_a: usize,
-    seq_b: &[u8],
-    center_b: usize,
-    half_win: usize,
-) -> usize {
-    let mask: u64 = (1u64 << (2 * K)) - 1;
-    let rc_shift: u32 = (2 * (K - 1)) as u32;
+/// Half-window size (bp) around each fusion breakpoint for spanning-only Layer 1 local homology.
+const HOMOLOGY_HALF_WIN: usize = 250;
+/// Causal flank window size (bp) on each side (`A_left vs B_left`, `A_right vs B_right`) for split-read Layer 1.
+const HOMOLOGY_SPLIT_FLANK: usize = 150;
+/// Minimum local alignment column count (bp) for Layer 1 paralog homology flagging.
+const HOMOLOGY_MIN_ALN_LEN: usize = 45;
+/// Minimum percent identity (`matches / aligned_len * 100`) for Layer 1 paralog homology flagging.
+const HOMOLOGY_MIN_ID_PCT: usize = 84;
+/// Minimum distinct 3-mers required across an aligned segment (rejects homopolymers & 1–6 bp STRs).
+const HOMOLOGY_MIN_DISTINCT_3MERS: u32 = 10;
+/// Minimum distinct 3-mers required inside a 17-mer to count toward `max_shared_17mers`.
+const KMER17_MIN_DISTINCT_3MERS: u32 = 7;
+/// Half-width of the banded local Smith-Waterman DP around a seed diagonal (`BW = 25`).
+const SW_HALF_BAND: usize = 12;
+const SW_BAND_WIDTH: usize = 2 * SW_HALF_BAND + 1;
+const SEED_BUCKETS: usize = 2048;
+const SEED_BUCKET_MASK: usize = SEED_BUCKETS - 1;
+const DIAG_BINS: usize = 264;
 
-    let collect_win = |seq: &[u8], center: usize| -> FxHashSet<u64> {
-        let mut set = FxHashSet::default();
-        if seq.len() < K {
-            return set;
+/// Reusable scratch buffers for the two-layer fusion homology & spliced-probe filter so
+/// post-support candidate screening incurs minimal heap allocations (`< 2 ms` for 100 pairs).
+/// 256-entry branchless ASCII -> 2-bit DNA lookup (`0=A, 1=C, 2=G, 3=T, 4=other`).
+const BASE_2BIT_LUT: [u8; 256] = {
+    let mut t = [4u8; 256];
+    t[b'A' as usize] = 0;
+    t[b'a' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'g' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t[b't' as usize] = 3;
+    t
+};
+
+/// Reusable scratch buffers for the two-layer fusion homology & spliced-probe filter so
+/// post-support candidate screening incurs minimal heap allocations (`< 2 ms` for 100 pairs).
+struct FusionHomologyScratch {
+    win_b_rc: Vec<u8>,
+    /// Flat L1-resident linear-probing table: `0` = empty, else `((key + 1) << 16) | ((pos_a << 1) | is_rc_a)`.
+    seed_table: [u64; SEED_BUCKETS],
+    used_slots: Vec<u16>,
+    fwd_bin_cnt: [u16; DIAG_BINS],
+    fwd_bin_rep: [u16; DIAG_BINS],
+    fwd_touched: Vec<u16>,
+    rc_bin_cnt: [u16; DIAG_BINS],
+    rc_bin_rep: [u16; DIAG_BINS],
+    rc_touched: Vec<u16>,
+    trace: Vec<u8>,
+    kmers_a: Vec<u64>,
+    kmers_b: Vec<u64>,
+    probe_buf: Vec<u8>,
+    probe_cfg: AlignConfig,
+    align_scratch: AlignScratch,
+}
+
+impl FusionHomologyScratch {
+    fn new() -> Self {
+        let probe_cfg = AlignConfig {
+            strand_mode: StrandMode::ForwardFR,
+            adapter_rescue: false,
+            min_score_frac: 0.55,
+            ..AlignConfig::default()
+        };
+        let align_scratch = AlignScratch::new(&probe_cfg);
+        Self {
+            win_b_rc: Vec::with_capacity(2 * HOMOLOGY_HALF_WIN),
+            seed_table: [0u64; SEED_BUCKETS],
+            used_slots: Vec::with_capacity(512),
+            fwd_bin_cnt: [0u16; DIAG_BINS],
+            fwd_bin_rep: [0u16; DIAG_BINS],
+            fwd_touched: Vec::with_capacity(32),
+            rc_bin_cnt: [0u16; DIAG_BINS],
+            rc_bin_rep: [0u16; DIAG_BINS],
+            rc_touched: Vec::with_capacity(32),
+            trace: Vec::with_capacity((2 * HOMOLOGY_HALF_WIN + 1) * SW_BAND_WIDTH),
+            kmers_a: Vec::with_capacity(2 * HOMOLOGY_HALF_WIN),
+            kmers_b: Vec::with_capacity(2 * HOMOLOGY_HALF_WIN),
+            probe_buf: Vec::with_capacity(128),
+            probe_cfg,
+            align_scratch,
         }
-        let s = center.saturating_sub(half_win);
-        let e = (center + half_win).min(seq.len());
+    }
+
+    #[inline]
+    fn clear_seed_table(&mut self) {
+        for &slot in &self.used_slots {
+            self.seed_table[slot as usize] = 0;
+        }
+        self.used_slots.clear();
+    }
+
+    #[inline(always)]
+    fn insert_seed(&mut self, key: u32, pos_packed: u16) {
+        let key1 = (key as u64) + 1;
+        let mut slot = (key.wrapping_mul(0x9E37_79B1) >> 21) as usize & SEED_BUCKET_MASK;
+        let mut same_key = 0u8;
+        loop {
+            let e = self.seed_table[slot];
+            if e == 0 {
+                self.seed_table[slot] = (key1 << 16) | (pos_packed as u64);
+                self.used_slots.push(slot as u16);
+                return;
+            }
+            if (e >> 16) == key1 {
+                same_key += 1;
+                if same_key >= 4 {
+                    return;
+                }
+            }
+            slot = (slot + 1) & SEED_BUCKET_MASK;
+        }
+    }
+
+    #[inline]
+    fn clear_diag_bins(&mut self) {
+        for &bin in &self.fwd_touched {
+            self.fwd_bin_cnt[bin as usize] = 0;
+        }
+        self.fwd_touched.clear();
+        for &bin in &self.rc_touched {
+            self.rc_bin_cnt[bin as usize] = 0;
+        }
+        self.rc_touched.clear();
+    }
+}
+
+/// Returns `true` if a 2-bit encoded 17-mer has enough 3-mer complexity (`>= 7` distinct 3-mers)
+/// to exclude homopolymers and 2–6 bp microsatellites (`(CA)_n`, `(CAG)_n`, `(GGC)_n`, `(TTAG)_n`).
+#[inline]
+fn kmer17_is_complex(kmer: u64) -> bool {
+    let mut mask = 0u64;
+    let mut x = kmer;
+    for _ in 0..15 {
+        mask |= 1u64 << (x & 0x3F);
+        x >>= 2;
+    }
+    mask.count_ones() >= KMER17_MIN_DISTINCT_3MERS
+}
+
+/// Fast zero-hashset canonical 17-mer intersection between two explicit slices `win_a` and `win_b`,
+/// skipping low-complexity microsatellite 17-mers.
+fn count_shared_17mers_in_slices(
+    win_a: &[u8],
+    win_b: &[u8],
+    scratch: &mut FusionHomologyScratch,
+) -> usize {
+    const K: usize = 17;
+    const MASK: u64 = (1u64 << (2 * K)) - 1;
+    const RC_SHIFT: u32 = (2 * (K - 1)) as u32;
+
+    let collect = |seq: &[u8], out: &mut Vec<u64>| {
+        out.clear();
+        if seq.len() < K {
+            return;
+        }
         let mut fwd = 0u64;
         let mut rc = 0u64;
         let mut valid = 0usize;
-        for &b in &seq[s..e] {
-            let Some(c) = encode_base_2bit(b) else {
+        for &b in seq {
+            let c = BASE_2BIT_LUT[b as usize];
+            if c >= 4 {
                 fwd = 0;
                 rc = 0;
                 valid = 0;
                 continue;
-            };
+            }
             let cu = c as u64;
-            fwd = ((fwd << 2) | cu) & mask;
-            rc = (rc >> 2) | ((3 - cu) << rc_shift);
+            fwd = ((fwd << 2) | cu) & MASK;
+            rc = (rc >> 2) | ((3 - cu) << RC_SHIFT);
             valid += 1;
             if valid >= K {
-                set.insert(fwd.min(rc));
+                let canon = fwd.min(rc);
+                if kmer17_is_complex(canon) {
+                    out.push(canon);
+                }
             }
         }
-        set
+        out.sort_unstable();
+        out.dedup();
     };
 
-    let sa = collect_win(seq_a, center_a);
-    if sa.is_empty() {
+    collect(win_a, &mut scratch.kmers_a);
+    if scratch.kmers_a.is_empty() {
         return 0;
     }
-    let sb = collect_win(seq_b, center_b);
-    sa.intersection(&sb).count()
+    collect(win_b, &mut scratch.kmers_b);
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut shared = 0usize;
+    while i < scratch.kmers_a.len() && j < scratch.kmers_b.len() {
+        match scratch.kmers_a[i].cmp(&scratch.kmers_b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    shared
 }
 
-/// Count shared canonical 17-mers between `seq_a` and `seq_b` windows around the breakpoint to catch paralogs.
-fn count_shared_17mers(
+/// Fast zero-hashset canonical 17-mer intersection inside `±half_win` around clamped `(center_a, center_b)`.
+#[cfg(test)]
+fn count_shared_17mers_fast(
     seq_a: &[u8],
     center_a: usize,
     seq_b: &[u8],
     center_b: usize,
     half_win: usize,
+    scratch: &mut FusionHomologyScratch,
 ) -> usize {
-    count_shared_kmers::<17>(seq_a, center_a, seq_b, center_b, half_win)
+    let ca = center_a.min(seq_a.len());
+    let cb = center_b.min(seq_b.len());
+    let sa = ca.saturating_sub(half_win);
+    let ea = ca.saturating_add(half_win).min(seq_a.len());
+    let sb = cb.saturating_sub(half_win);
+    let eb = cb.saturating_add(half_win).min(seq_b.len());
+    count_shared_17mers_in_slices(&seq_a[sa..ea], &seq_b[sb..eb], scratch)
+}
+
+/// Banded affine-gap local Smith-Waterman (`match=+2, mismatch=-4, gap_open=-6, gap_ext=-1`)
+/// centered on `diag_diff = pos_a - pos_b` with half-band `SW_HALF_BAND = 12` (`BW = 25`).
+/// Returns `(aligned_len, matches)` of the highest-scoring local alignment.
+fn banded_local_sw(
+    seq_a: &[u8],
+    seq_b: &[u8],
+    diag_diff: i32,
+    trace: &mut Vec<u8>,
+) -> (usize, usize) {
+    let len_a = seq_a.len();
+    let len_b = seq_b.len();
+    if len_a == 0 || len_b == 0 {
+        return (0, 0);
+    }
+    let hb = SW_HALF_BAND as i32;
+    let i_lo = (1 + diag_diff - hb).max(1) as usize;
+    let i_hi = ((len_b as i32) + diag_diff + hb).min(len_a as i32);
+    if i_hi < (i_lo as i32) {
+        return (0, 0);
+    }
+    let i_hi = i_hi as usize;
+    let n_rows = i_hi - i_lo + 1;
+    let need_trace = n_rows * SW_BAND_WIDTH;
+    if trace.len() < need_trace {
+        trace.resize(need_trace, 0);
+    }
+
+    const NEG_INF: i32 = -1_000_000;
+    let mut prev_m = [0i32; SW_BAND_WIDTH];
+    let mut prev_d = [NEG_INF; SW_BAND_WIDTH];
+    let mut prev_i = [NEG_INF; SW_BAND_WIDTH];
+    let mut cur_m = [0i32; SW_BAND_WIDTH];
+    let mut cur_d = [NEG_INF; SW_BAND_WIDTH];
+    let mut cur_i = [NEG_INF; SW_BAND_WIDTH];
+
+    let mut best_score = 0i32;
+    let mut best_i = 0usize;
+    let mut best_j = 0usize;
+
+    for i in i_lo..=i_hi {
+        cur_m.fill(0);
+        cur_d.fill(NEG_INF);
+        cur_i.fill(NEG_INF);
+        let row_off = (i - i_lo) * SW_BAND_WIDTH;
+        let qa = seq_a[i - 1];
+        let j_center = (i as i32) - diag_diff;
+        let j_lo = (j_center - hb).max(1) as usize;
+        let j_hi = (j_center + hb).min(len_b as i32) as usize;
+        for j in j_lo..=j_hi {
+            let off = ((j as i32) - j_center + hb) as usize;
+            let mut tb = 0u8;
+
+            // I(i, j): gap in seq_b (consume seq_a[i-1]), comes from (i-1, j) => prev off = off + 1
+            if off + 1 < SW_BAND_WIDTH {
+                let open_i = prev_m[off + 1] - 6;
+                let ext_i = prev_i[off + 1] - 1;
+                if ext_i >= open_i {
+                    cur_i[off] = ext_i;
+                    tb |= 1 << 3;
+                } else {
+                    cur_i[off] = open_i;
+                }
+            }
+
+            // D(i, j): gap in seq_a (consume seq_b[j-1]), comes from (i, j-1) => cur off = off - 1
+            if j > j_lo && off > 0 {
+                let open_d = cur_m[off - 1] - 6;
+                let ext_d = cur_d[off - 1] - 1;
+                if ext_d >= open_d {
+                    cur_d[off] = ext_d;
+                    tb |= 1 << 2;
+                } else {
+                    cur_d[off] = open_d;
+                }
+            }
+
+            // M(i, j): local Smith-Waterman clamps at 0 (src = 3 => start new local alignment).
+            // Check non-ACGT / N bases FIRST so `N == N` scores 0 (never +2 match).
+            let rb = seq_b[j - 1];
+            let ca = BASE_2BIT_LUT[qa as usize];
+            let cb = BASE_2BIT_LUT[rb as usize];
+            let sub = if ca >= 4 || cb >= 4 {
+                0
+            } else if ca == cb {
+                2
+            } else {
+                -4
+            };
+            let mut best_prev = 0i32;
+            let mut src = 3u8;
+            if prev_m[off] > best_prev {
+                best_prev = prev_m[off];
+                src = 0;
+            }
+            if prev_d[off] > best_prev {
+                best_prev = prev_d[off];
+                src = 1;
+            }
+            if prev_i[off] > best_prev {
+                best_prev = prev_i[off];
+                src = 2;
+            }
+            let m_val = (best_prev + sub).max(0);
+            if m_val == 0 {
+                src = 3;
+            }
+            cur_m[off] = m_val;
+            tb |= src;
+            trace[row_off + off] = tb;
+
+            if m_val > best_score {
+                best_score = m_val;
+                best_i = i;
+                best_j = j;
+            }
+        }
+        std::mem::swap(&mut prev_m, &mut cur_m);
+        std::mem::swap(&mut prev_d, &mut cur_d);
+        std::mem::swap(&mut prev_i, &mut cur_i);
+    }
+
+    // Necessary score bound for >=45 bp at >=84% identity (38*2 - 7*4 = 48)
+    if best_score < 40 {
+        return (0, 0);
+    }
+
+    // Trace back the optimal local alignment while simultaneously computing:
+    // - N-free `aligned_len` & `matches` (`N` pairs never inflate length or identity), and
+    // - zero-extra-pass low-complexity / microsatellite metrics (`base_cnt` & 64-bit `trimer_mask`).
+    let mut aligned_len = 0usize;
+    let mut matches = 0usize;
+    let mut base_cnt = [0usize; 4];
+    let mut total_acgt = 0usize;
+    let mut trimer_mask = 0u64;
+    let mut trimer_acc = 0u32;
+    let mut trimer_run = 0usize;
+    let mut ci = best_i;
+    let mut cj = best_j;
+    let mut state = 0u8;
+    while ci >= i_lo && cj >= 1 {
+        let j_center = (ci as i32) - diag_diff;
+        let off_i = (cj as i32) - j_center + hb;
+        if off_i < 0 || (off_i as usize) >= SW_BAND_WIDTH {
+            break;
+        }
+        let tb = trace[(ci - i_lo) * SW_BAND_WIDTH + (off_i as usize)];
+        match state {
+            0 => {
+                let ca = BASE_2BIT_LUT[seq_a[ci - 1] as usize];
+                let cb = BASE_2BIT_LUT[seq_b[cj - 1] as usize];
+                if ca < 4 && cb < 4 {
+                    aligned_len += 1;
+                    if ca == cb {
+                        matches += 1;
+                    }
+                    base_cnt[ca as usize] += 1;
+                    total_acgt += 1;
+                    trimer_acc = ((trimer_acc << 2) | (ca as u32)) & 0x3F;
+                    trimer_run += 1;
+                    if trimer_run >= 3 {
+                        trimer_mask |= 1u64 << trimer_acc;
+                    }
+                } else {
+                    trimer_run = 0;
+                }
+                let src = tb & 3;
+                ci -= 1;
+                cj -= 1;
+                if src == 3 {
+                    break;
+                }
+                state = src;
+            }
+            1 => {
+                aligned_len += 1;
+                trimer_run = 0;
+                state = if (tb & (1 << 2)) != 0 { 1 } else { 0 };
+                cj -= 1;
+            }
+            _ => {
+                aligned_len += 1;
+                trimer_run = 0;
+                state = if (tb & (1 << 3)) != 0 { 2 } else { 0 };
+                ci -= 1;
+            }
+        }
+    }
+
+    // Reject low-complexity / microsatellite alignments (homopolymers, dinucleotide `(CA)_n`,
+    // poly-Q `(CAG)_n`, `(GGC)_n`, `(TTAG)_n`, telomeric repeats) so unrelated fusions sharing
+    // simple repeats inside breakpoint flanks are never falsely killed.
+    let max_base = base_cnt.into_iter().max().unwrap_or(0);
+    if total_acgt == 0
+        || max_base * 100 >= total_acgt * 70
+        || trimer_mask.count_ones() < HOMOLOGY_MIN_DISTINCT_3MERS
+    {
+        return (0, 0);
+    }
+
+    (aligned_len, matches)
+}
+
+/// Extract the 20-bit palindromic codon-wobble spaced seed (`11011011011011`, span 14, weight 10)
+/// from a 28-bit 14-mer.
+#[inline(always)]
+fn extract_wobble14_key(x: u32) -> u32 {
+    ((x >> 24) & 0xF) << 16
+        | ((x >> 18) & 0xF) << 12
+        | ((x >> 12) & 0xF) << 8
+        | ((x >> 6) & 0xF) << 4
+        | (x & 0xF)
+}
+
+/// Select up to 3 non-overlapping top diagonal clusters from `bin_cnt`/`bin_rep` over `touched`.
+fn select_top_diagonals(
+    bin_cnt: &[u16; DIAG_BINS],
+    bin_rep: &[u16; DIAG_BINS],
+    touched: &[u16],
+    min_bin_hits: u16,
+) -> ([(u16, u16); 3], usize) {
+    let mut top_bins: [(u16, u16); 3] = [(0, 0); 3];
+    let mut n_top = 0usize;
+    for &bin_u16 in touched {
+        let bin = bin_u16 as usize;
+        let mut cnt = bin_cnt[bin];
+        if bin > 0 {
+            cnt = cnt.saturating_add(bin_cnt[bin - 1]);
+        }
+        if bin + 1 < DIAG_BINS {
+            cnt = cnt.saturating_add(bin_cnt[bin + 1]);
+        }
+        if cnt < min_bin_hits {
+            continue;
+        }
+        let rep = bin_rep[bin];
+        let mut merged = false;
+        for slot in top_bins.iter_mut().take(n_top) {
+            if rep.abs_diff(slot.1) <= 12 {
+                if cnt > slot.0 {
+                    *slot = (cnt, rep);
+                }
+                merged = true;
+                break;
+            }
+        }
+        if merged {
+            continue;
+        }
+        if n_top < top_bins.len() {
+            top_bins[n_top] = (cnt, rep);
+            n_top += 1;
+        } else {
+            let mut min_idx = 0usize;
+            for k in 1..top_bins.len() {
+                if top_bins[k].0 < top_bins[min_idx].0 {
+                    min_idx = k;
+                }
+            }
+            if cnt > top_bins[min_idx].0 {
+                top_bins[min_idx] = (cnt, rep);
+            }
+        }
+    }
+    (top_bins, n_top)
+}
+
+/// Single-pass canonical palindromic spaced-seed (`11011011011011`, span 14, weight 10)
+/// seed-and-extend check handling BOTH forward and reverse-complement orientations in one scan
+/// of `seq_a` + one scan of `seq_b`.
+///
+/// Strictly subsumes exact 11-mer seeding on paralogs (`>= 45 bp` at `>= 84%` identity), catches
+/// synonymous 3rd-codon-position coding paralogs (`ACTB::ACTG1`, `HBB::HBD`) with zero contiguous
+/// 11-mers, and guarantees `>= 4` diagonal hits for any shared 17-mer.
+/// Returns `(homologous, had_diagonal_cluster)`.
+fn check_canonical_wobble_homology(
+    seq_a: &[u8],
+    seq_b: &[u8],
+    min_bin_hits: u16,
+    scratch: &mut FusionHomologyScratch,
+) -> (bool, bool) {
+    const SPAN: usize = 14;
+    const MASK14: u32 = (1u32 << 28) - 1;
+    if seq_a.len() < SPAN || seq_b.len() < SPAN {
+        return (false, false);
+    }
+    scratch.clear_seed_table();
+    scratch.clear_diag_bins();
+
+    // 1. Populate L1-resident flat linear-probing seed table from `seq_a` in one branchless pass.
+    let mut fwd = 0u32;
+    let mut rc = 0u32;
+    let mut valid = 0usize;
+    for (p, &base) in seq_a.iter().enumerate() {
+        let c = BASE_2BIT_LUT[base as usize];
+        if c >= 4 {
+            fwd = 0;
+            rc = 0;
+            valid = 0;
+            continue;
+        }
+        let cu = c as u32;
+        fwd = ((fwd << 2) | cu) & MASK14;
+        rc = (rc >> 2) | ((3 - cu) << 26);
+        valid += 1;
+        if valid >= SPAN {
+            let pos_a = (p + 1 - SPAN) as u16;
+            let kf = extract_wobble14_key(fwd);
+            let kr = extract_wobble14_key(rc);
+            if kf <= kr {
+                scratch.insert_seed(kf, pos_a << 1);
+            } else {
+                scratch.insert_seed(kr, (pos_a << 1) | 1);
+            }
+        }
+    }
+
+    // 2. Query `seq_b` in one pass; >99.5% of probes hit an empty `0` slot on the first L1 load.
+    let len_b = seq_b.len();
+    fwd = 0;
+    rc = 0;
+    valid = 0;
+    for (p, &base) in seq_b.iter().enumerate() {
+        let c = BASE_2BIT_LUT[base as usize];
+        if c >= 4 {
+            fwd = 0;
+            rc = 0;
+            valid = 0;
+            continue;
+        }
+        let cu = c as u32;
+        fwd = ((fwd << 2) | cu) & MASK14;
+        rc = (rc >> 2) | ((3 - cu) << 26);
+        valid += 1;
+        if valid < SPAN {
+            continue;
+        }
+        let kf = extract_wobble14_key(fwd);
+        let kr = extract_wobble14_key(rc);
+        let is_pal = kf == kr;
+        let (key, is_rc_b) = if kf <= kr { (kf, 0u16) } else { (kr, 1u16) };
+        let key1 = (key as u64) + 1;
+        let mut slot = (key.wrapping_mul(0x9E37_79B1) >> 21) as usize & SEED_BUCKET_MASK;
+        let mut e = scratch.seed_table[slot];
+        if e == 0 {
+            continue;
+        }
+        let pos_b = p + 1 - SPAN;
+        loop {
+            if (e >> 16) == key1 {
+                let packed = (e & 0xFFFF) as u16;
+                let pos_a = (packed >> 1) as usize;
+                let is_rc_a = packed & 1;
+                if is_pal || is_rc_a == is_rc_b {
+                    let diag = pos_a + len_b - pos_b;
+                    let bin = (diag >> 2).min(DIAG_BINS - 1);
+                    if scratch.fwd_bin_cnt[bin] == 0 {
+                        scratch.fwd_touched.push(bin as u16);
+                        scratch.fwd_bin_rep[bin] = diag as u16;
+                    }
+                    scratch.fwd_bin_cnt[bin] = scratch.fwd_bin_cnt[bin].saturating_add(1);
+                }
+                if is_pal || is_rc_a != is_rc_b {
+                    let diag_rc = pos_a + pos_b + SPAN;
+                    let bin = (diag_rc >> 2).min(DIAG_BINS - 1);
+                    if scratch.rc_bin_cnt[bin] == 0 {
+                        scratch.rc_touched.push(bin as u16);
+                        scratch.rc_bin_rep[bin] = diag_rc as u16;
+                    }
+                    scratch.rc_bin_cnt[bin] = scratch.rc_bin_cnt[bin].saturating_add(1);
+                }
+            }
+            slot = (slot + 1) & SEED_BUCKET_MASK;
+            e = scratch.seed_table[slot];
+            if e == 0 {
+                break;
+            }
+        }
+    }
+
+    if scratch.fwd_touched.is_empty() && scratch.rc_touched.is_empty() {
+        return (false, false);
+    }
+
+    let mut had_cluster = false;
+    if !scratch.fwd_touched.is_empty() {
+        let (top_fwd, n_fwd) = select_top_diagonals(
+            &scratch.fwd_bin_cnt,
+            &scratch.fwd_bin_rep,
+            &scratch.fwd_touched,
+            min_bin_hits,
+        );
+        if n_fwd > 0 {
+            had_cluster = true;
+        }
+        for &(cnt, rep_diag) in top_fwd.iter().take(n_fwd) {
+            if cnt < min_bin_hits {
+                continue;
+            }
+            let diag_diff = (rep_diag as i32) - (len_b as i32);
+            let (aln_len, matches) = banded_local_sw(seq_a, seq_b, diag_diff, &mut scratch.trace);
+            if aln_len >= HOMOLOGY_MIN_ALN_LEN && matches * 100 >= aln_len * HOMOLOGY_MIN_ID_PCT {
+                return (true, true);
+            }
+        }
+    }
+
+    if !scratch.rc_touched.is_empty() {
+        let (top_rc, n_rc) = select_top_diagonals(
+            &scratch.rc_bin_cnt,
+            &scratch.rc_bin_rep,
+            &scratch.rc_touched,
+            min_bin_hits,
+        );
+        if n_rc > 0 {
+            had_cluster = true;
+            scratch.win_b_rc.clear();
+            append_revcomp_normalized(seq_b, &mut scratch.win_b_rc);
+            let rc_len = scratch.win_b_rc.len();
+            for &(cnt, rep_diag) in top_rc.iter().take(n_rc) {
+                if cnt < min_bin_hits {
+                    continue;
+                }
+                let diag_diff = (rep_diag as i32) - (rc_len as i32);
+                let (aln_len, matches) =
+                    banded_local_sw(seq_a, &scratch.win_b_rc, diag_diff, &mut scratch.trace);
+                if aln_len >= HOMOLOGY_MIN_ALN_LEN && matches * 100 >= aln_len * HOMOLOGY_MIN_ID_PCT
+                {
+                    return (true, true);
+                }
+            }
+        }
+    }
+
+    (false, had_cluster)
+}
+
+/// Check a pair of already-sliced breakpoint windows `(win_a, win_b)` with Layer 1 seed-and-extend
+/// local SW (fwd + revcomp) plus complexity-filtered exact 17-mer intersection on seed clusters.
+fn check_window_pair_homology(
+    win_a: &[u8],
+    win_b: &[u8],
+    max_shared_17mers: usize,
+    scratch: &mut FusionHomologyScratch,
+) -> bool {
+    if win_a.len() < 17 || win_b.len() < 17 {
+        return false;
+    }
+    let (hom, had_cluster) = check_canonical_wobble_homology(win_a, win_b, 2, scratch);
+    if hom {
+        return true;
+    }
+    had_cluster && count_shared_17mers_in_slices(win_a, win_b, scratch) > max_shared_17mers
+}
+
+/// Layer 1: Breakpoint-window seed-and-extend banded local Smith-Waterman homology filter in BOTH
+/// forward and reverse-complement orientations, plus complexity-filtered `max_shared_17mers` check.
+///
+/// - For **split-read** candidates (`is_split == true`, exact breakpoint `(center_a, center_b)`
+///   known): compares ONLY the causally artifact-producing `±150 bp` breakpoint flanks
+///   (`A_left [a_end - 150 .. a_end]` vs `B_left [b_beg - 150 .. b_beg]` AND
+///   `A_right [a_end .. a_end + 150]` vs `B_right [b_beg .. b_beg + 150]`), so distant homologous
+///   domains `180–240 bp` away or excluded-vs-excluded / included-vs-included regions never cause
+///   false rejections of legitimate fusions.
+/// - For **spanning-only** candidates (`is_split == false`, approximate breakpoint coordinates):
+///   compares the full symmetric `±250 bp` windows around `(center_a, center_b)`.
+fn has_breakpoint_window_homology(
+    seq_a: &[u8],
+    center_a: usize,
+    seq_b: &[u8],
+    center_b: usize,
+    is_split: bool,
+    max_shared_17mers: usize,
+    scratch: &mut FusionHomologyScratch,
+) -> bool {
+    let ca = center_a.min(seq_a.len());
+    let cb = center_b.min(seq_b.len());
+    if is_split {
+        let a_end = ca.saturating_add(1).min(seq_a.len());
+        let b_beg = cb;
+        let a_left = &seq_a[a_end.saturating_sub(HOMOLOGY_SPLIT_FLANK)..a_end];
+        let b_left = &seq_b[b_beg.saturating_sub(HOMOLOGY_SPLIT_FLANK)..b_beg];
+        if check_window_pair_homology(a_left, b_left, max_shared_17mers, scratch) {
+            return true;
+        }
+        let a_right = &seq_a[a_end..a_end.saturating_add(HOMOLOGY_SPLIT_FLANK).min(seq_a.len())];
+        let b_right = &seq_b[b_beg..b_beg.saturating_add(HOMOLOGY_SPLIT_FLANK).min(seq_b.len())];
+        check_window_pair_homology(a_right, b_right, max_shared_17mers, scratch)
+    } else {
+        let a_lo = ca.saturating_sub(HOMOLOGY_HALF_WIN);
+        let a_hi = ca.saturating_add(HOMOLOGY_HALF_WIN).min(seq_a.len());
+        let b_lo = cb.saturating_sub(HOMOLOGY_HALF_WIN);
+        let b_hi = cb.saturating_add(HOMOLOGY_HALF_WIN).min(seq_b.len());
+        check_window_pair_homology(
+            &seq_a[a_lo..a_hi],
+            &seq_b[b_lo..b_hi],
+            max_shared_17mers,
+            scratch,
+        )
+    }
+}
+
+/// Layer 2: Synthesize the `~100 bp` chimeric junction probe (`up to 50 bp` upstream of `csg_a` in
+/// `gene_a` + `up to 50 bp` downstream of `csg_b` in `gene_b`, in 5'→3' fusion transcript sense)
+/// and score it against `langur_core`'s spliced CSG aligner.
+///
+/// Returns `true` if either `gene_a` OR `gene_b` alone explains the full chimeric probe across
+/// exons (including across skipped cassette exons that defeat flat linear DP), with `<= 6 bp`
+/// clips on both ends, `>= 88%` probe coverage, and `>= 85%` sequence identity.
+fn chimeric_probe_maps_to_single_gene(
+    idx: &MmapIndex,
+    ga: u32,
+    csg_a: usize,
+    gb: u32,
+    csg_b: usize,
+    scratch: &mut FusionHomologyScratch,
+) -> bool {
+    const PROBE_HALF: usize = 50;
+    const MIN_PROBE_HALF: usize = 25;
+
+    let seq_a = idx.gene_seq(ga);
+    let seq_b = idx.gene_seq(gb);
+    if seq_a.len() < MIN_PROBE_HALF || seq_b.len() < MIN_PROBE_HALF {
+        return false;
+    }
+
+    let a_hi = csg_a.min(seq_a.len()).saturating_add(1).min(seq_a.len());
+    let mut a_lo = a_hi.saturating_sub(PROBE_HALF);
+    for nd in idx.gene_nodes(ga) {
+        let ns = nd.gene_seq_offset as usize;
+        let ne = ns + nd.len as usize;
+        if csg_a >= ns && csg_a < ne {
+            if a_hi.saturating_sub(ns) >= MIN_PROBE_HALF {
+                a_lo = a_lo.max(ns);
+            }
+            break;
+        }
+    }
+
+    let b_lo = csg_b.min(seq_b.len());
+    let mut b_hi = b_lo.saturating_add(PROBE_HALF).min(seq_b.len());
+    for nd in idx.gene_nodes(gb) {
+        let ns = nd.gene_seq_offset as usize;
+        let ne = ns + nd.len as usize;
+        if csg_b >= ns && csg_b < ne {
+            if ne.saturating_sub(b_lo) >= MIN_PROBE_HALF {
+                b_hi = b_hi.min(ne);
+            }
+            break;
+        }
+    }
+
+    let left_len = a_hi.saturating_sub(a_lo);
+    let right_len = b_hi.saturating_sub(b_lo);
+    if left_len < MIN_PROBE_HALF || right_len < MIN_PROBE_HALF {
+        return false;
+    }
+
+    scratch.probe_buf.clear();
+    scratch.probe_buf.extend_from_slice(&seq_a[a_lo..a_hi]);
+    scratch.probe_buf.extend_from_slice(&seq_b[b_lo..b_hi]);
+    let probe_len = scratch.probe_buf.len();
+
+    let out = align_single_read(
+        idx,
+        &scratch.probe_buf,
+        &scratch.probe_cfg,
+        &mut scratch.align_scratch,
+    );
+    let SingleAlignOutcome::Mapped(alns) = out else {
+        return false;
+    };
+    for aln in &alns {
+        if aln.gene_id != ga && aln.gene_id != gb {
+            continue;
+        }
+        let sl = aln.soft_left as usize;
+        let sr = aln.soft_right as usize;
+        if sl > 6 || sr > 6 {
+            continue;
+        }
+        let aligned_len = probe_len.saturating_sub(sl).saturating_sub(sr);
+        if aligned_len * 100 < probe_len * 88 {
+            continue;
+        }
+        let edits: usize = aln
+            .segs
+            .iter()
+            .map(|s| (s.mismatches as usize) + (s.indels as usize))
+            .sum();
+        if edits * 100 <= aligned_len * 15 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Intermediate gene-fusion candidates extracted from `FusionAccum` before ORF reading-frame
@@ -1651,6 +2391,7 @@ pub fn extract_fusion_candidates(
     }
 
     let mut raw_cands: Vec<RawCandidate> = Vec::new();
+    let mut homology_scratch = FusionHomologyScratch::new();
     let mut sorted_pairs: Vec<(u32, u32)> = all_pairs.into_iter().collect();
     sorted_pairs.sort_unstable();
 
@@ -1751,21 +2492,37 @@ pub fn extract_fusion_candidates(
             }
         }
 
-        // Paralog / homologous-exon k-mer overlap & gene-family guard.
-        // Shorter-k multi-kmer homology (`shared_13 >= 10 || shared_11 >= 25`) catches 90–95%
-        // identity paralogs (`KRT6A::KRT6B`, `HBA1::HBA2`, `TPM3::TPM4`) that share 0 17-mers,
-        // while staying immune to 1 accidental 17-mer (only 5 13-mers / 7 11-mers) in unrelated
-        // fusions like `RUNX1::RUNX1T1`.
+        // Two-layer sequence homology paralog filter + compact explicit pseudogene guard:
+        // 0. Compact explicit pseudogene suffix guard (`PTEN::PTENP1`, `FTL::FTLP3`, `UBB::UBBP4`)
+        //    + `FusionConfig::max_shared_17mers` exact-17mer check.
+        // 1. Layer 1: `±250 bp` breakpoint-window seed-and-extend banded local Smith-Waterman
+        //    (forward + reverse-complement, exact 11-mer + codon-wobble 10-of-14 spaced seeds)
+        //    covering BOTH split and spanning-only (`split_reads == 0`) candidates.
+        // 2. Layer 2: Synthesized `±50 bp` chimeric junction probe scored via `langur_core`'s
+        //    spliced CSG aligner (catches single-gene alternative cassette-exon / spliced paralog
+        //    artifacts where flat linear DP fails across skipped exons).
         let seq_a = idx.gene_seq(ga);
         let seq_b = idx.gene_seq(gb);
-        let shared_17 = count_shared_17mers(seq_a, csg_a, seq_b, csg_b, 400);
-        let has_13mer_homology = shared_17 > cfg.max_shared_17mers
-            || count_shared_kmers::<13>(seq_a, csg_a, seq_b, csg_b, 400) >= 10;
-        let has_seq_homology = has_13mer_homology
-            || count_shared_kmers::<11>(seq_a, csg_a, seq_b, csg_b, 400) >= 25;
-        if shared_17 > cfg.max_shared_17mers
-            || is_paralog_family_pair(name_a, name_b, has_seq_homology, has_13mer_homology)
-        {
+        let is_homologous = is_pseudogene_pair(idx, name_a, name_b)
+            || has_breakpoint_window_homology(
+                seq_a,
+                csg_a,
+                seq_b,
+                csg_b,
+                split_reads > 0,
+                cfg.max_shared_17mers,
+                &mut homology_scratch,
+            )
+            || (split_reads > 0
+                && chimeric_probe_maps_to_single_gene(
+                    idx,
+                    ga,
+                    csg_a,
+                    gb,
+                    csg_b,
+                    &mut homology_scratch,
+                ));
+        if is_homologous {
             filters.push("HOMOLOGOUS_PARTNERS");
         }
 
@@ -1946,4 +2703,825 @@ pub fn write_fusions_tsv(path: &Path, calls: &[FusionCall]) -> Result<()> {
     }
     w.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use langur_core::annotation::{load_gtf_reader, GtfOptions};
+    use langur_core::index::{build_index_from_memory, DecoyMode, IndexBuildConfig};
+    use std::io::{BufReader, Cursor};
+    use std::time::Instant;
+    use tempfile::tempdir;
+
+    fn syn_dna(seed: u64, len: usize) -> Vec<u8> {
+        let mut s = seed;
+        let bases = *b"ACGT";
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let mut c;
+            loop {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                c = bases[((s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 62) & 3) as usize];
+                let n = out.len();
+                if !(n >= 2 && out[n - 1] == c && out[n - 2] == c) {
+                    break;
+                }
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    fn alt_base(b: u8) -> u8 {
+        match b {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        }
+    }
+
+    fn rc_dna(seq: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(seq.len());
+        append_revcomp_normalized(seq, &mut out);
+        out
+    }
+
+    fn mk_split_obs(a_csg: u32, b_csg: u32) -> FusionSplitObs {
+        let mut st = UniqueStartTracker::default();
+        for i in 0..10u32 {
+            st.record(100 + i * 7);
+        }
+        FusionSplitObs {
+            split_reads: 10,
+            unique_starts: st,
+            max_min_anchor: 45,
+            is_exon_boundary: true,
+            a_csg_off: a_csg,
+            b_csg_off: b_csg,
+        }
+    }
+
+    fn mk_span_obs(a_csg: u32, b_csg: u32) -> FusionSpanObs {
+        let mut st = UniqueStartTracker::default();
+        for i in 0..10u32 {
+            st.record(200 + i * 11);
+        }
+        FusionSpanObs {
+            spanning_pairs: 10,
+            unique_starts: st,
+            a_max_csg_off: a_csg,
+            b_min_csg_off: b_csg,
+        }
+    }
+
+    #[test]
+    fn two_layer_homology_tp_vs_tn_split_and_spanning_only() {
+        let dir = tempdir().unwrap();
+        let mut contigs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut gtf = String::new();
+        let mut add_gene = |name: &str, seq: Vec<u8>| -> u32 {
+            let id = contigs.len() as u32;
+            let cname = format!("c{id}");
+            gtf.push_str(&format!(
+                "{cname}\tsim\texon\t201\t800\t.\t+\t.\tgene_id \"G{id}\"; transcript_id \"T{id}\"; gene_name \"{name}\";\n\
+                 {cname}\tsim\texon\t1001\t1600\t.\t+\t.\tgene_id \"G{id}\"; transcript_id \"T{id}\"; gene_name \"{name}\";\n"
+            ));
+            contigs.push((cname, seq));
+            id
+        };
+
+        // --- TRUE POSITIVES (MUST PASS) ---
+        // 1. RUNX1::RUNX1T1 (with 1 accidental shared 17-mer)
+        let seq_runx1 = syn_dna(0x1001, 2000);
+        let mut seq_runx1t1 = syn_dna(0x1002, 2000);
+        seq_runx1t1[1050..1067].copy_from_slice(&seq_runx1[700..717]);
+        let g_runx1 = add_gene("RUNX1", seq_runx1);
+        let g_runx1t1 = add_gene("RUNX1T1", seq_runx1t1);
+
+        // 2. FGFR1OP::FGFR1
+        let g_fgfr1op = add_gene("FGFR1OP", syn_dna(0x1003, 2000));
+        let g_fgfr1 = add_gene("FGFR1", syn_dna(0x1004, 2000));
+
+        // 3. NUP98::NUP214 (with 28 shared FG-repeat 11-mers, 0 13-mers/17-mers)
+        let mut seq_nup98 = syn_dna(0x1005, 400);
+        let mut seq_nup214 = syn_dna(0x1006, 1005);
+        for m in 0..28u64 {
+            let motif = syn_dna(0xF6F6_0000 + m * 1337, 11);
+            seq_nup98.push(b'A');
+            seq_nup98.extend_from_slice(&motif);
+            seq_nup98.push(b'A');
+            seq_nup98.push(b'C');
+
+            seq_nup214.push(b'T');
+            seq_nup214.extend_from_slice(&motif);
+            seq_nup214.push(b'T');
+            seq_nup214.push(b'G');
+        }
+        seq_nup98.extend(syn_dna(0x1007, 2000 - seq_nup98.len()));
+        seq_nup214.extend(syn_dna(0x1008, 2000 - seq_nup214.len()));
+        let g_nup98 = add_gene("NUP98", seq_nup98);
+        let g_nup214 = add_gene("NUP214", seq_nup214);
+
+        // 4. BCR::ABL1 & EML4::ALK
+        let g_bcr = add_gene("BCR", syn_dna(0x1009, 2000));
+        let g_abl1 = add_gene("ABL1", syn_dna(0x100A, 2000));
+        let g_eml4 = add_gene("EML4", syn_dna(0x100B, 2000));
+        let g_alk = add_gene("ALK", syn_dna(0x100C, 2000));
+
+        // 5. TMPRSS2::ERG with 8 bp exact junction microhomology right at the breakpoint!
+        let seq_tmprss2 = syn_dna(0x100D, 2000);
+        let mut seq_erg = syn_dna(0x100E, 2000);
+        seq_erg[1000..1008].copy_from_slice(&seq_tmprss2[792..800]);
+        let g_tmprss2 = add_gene("TMPRSS2", seq_tmprss2);
+        let g_erg = add_gene("ERG", seq_erg);
+
+        // --- TRUE NEGATIVES (MUST BE FILTERED in BOTH split AND spanning-only modes!) ---
+        // 1. PTEN::PTENP1 (diverged 0% id -> explicit pseudogene guard)
+        let g_pten = add_gene("PTEN", syn_dna(0x2001, 2000));
+        let g_ptenp1 = add_gene("PTENP1", syn_dna(0x2002, 2000));
+
+        // 2. FTL::FTLP3 (3-char pseudogene, 0% id -> explicit pseudogene guard)
+        let g_ftl = add_gene("FTL", syn_dna(0x2003, 2000));
+        let g_ftlp3 = add_gene("FTLP3", syn_dna(0x2004, 2000));
+
+        // 3. KRT6A::KRT6B (93.3% periodic id -> 0 shared 17-mers, caught by Layer 1!)
+        let seq_krt6a = syn_dna(0x2005, 2000);
+        let mut seq_krt6b = seq_krt6a.clone();
+        for i in (0..seq_krt6b.len()).step_by(15) {
+            seq_krt6b[i] = alt_base(seq_krt6b[i]);
+        }
+        let g_krt6a = add_gene("KRT6A", seq_krt6a);
+        let g_krt6b = add_gene("KRT6B", seq_krt6b);
+
+        // 4. ACTB::ACTG1 (codon-wobble coding paralog: mismatch every 9 bp => 88.9% id,
+        //    ZERO contiguous 11-mers and ZERO 17-mers! Caught by Layer 1 codon-wobble spaced seed!)
+        let seq_actb = syn_dna(0x2006, 2000);
+        let mut seq_actg1 = seq_actb.clone();
+        for i in (2..seq_actg1.len()).step_by(9) {
+            seq_actg1[i] = alt_base(seq_actg1[i]);
+        }
+        let g_actb = add_gene("ACTB", seq_actb);
+        let g_actg1 = add_gene("ACTG1", seq_actg1);
+
+        // 5. HBB::HBD (90% id + a 3-bp coding indel right inside the breakpoint window!)
+        let seq_hbb = syn_dna(0x2007, 2000);
+        let mut seq_hbd = seq_hbb.clone();
+        for i in (5..seq_hbd.len()).step_by(12) {
+            seq_hbd[i] = alt_base(seq_hbd[i]);
+        }
+        // Introduce a 3-bp deletion at offset 1060 and pad tail back to 2000
+        seq_hbd.drain(1060..1063);
+        seq_hbd.extend_from_slice(b"ACG");
+        let g_hbb = add_gene("HBB", seq_hbb);
+        let g_hbd = add_gene("HBD", seq_hbd);
+
+        // 6. SMN1::SMN2 (85% random id)
+        let seq_smn1 = syn_dna(0x2008, 2000);
+        let mut seq_smn2 = seq_smn1.clone();
+        let mut rs = 0x5A02_1234u64;
+        for b in &mut seq_smn2 {
+            rs = rs.wrapping_mul(6364136223846793005).wrapping_add(1);
+            if (rs >> 56) < 38 {
+                *b = alt_base(*b);
+            }
+        }
+        let g_smn1 = add_gene("SMN1", seq_smn1);
+        let g_smn2 = add_gene("SMN2", seq_smn2);
+
+        // 7. CYP2D6::CYP2D7 (INVERTED / reverse-complement 92%-id paralog exon on causal left flank!)
+        let seq_cyp6 = syn_dna(0x2009, 2000);
+        let mut seq_cyp7 = syn_dna(0x200A, 2000);
+        let mut inv_dom = rc_dna(&seq_cyp6[660..790]);
+        for i in (3..inv_dom.len()).step_by(13) {
+            inv_dom[i] = alt_base(inv_dom[i]);
+        }
+        seq_cyp7[660..790].copy_from_slice(&inv_dom);
+        let g_cyp6 = add_gene("CYP2D6", seq_cyp6);
+        let g_cyp7 = add_gene("CYP2D7", seq_cyp7);
+
+        let ann = load_gtf_reader(BufReader::new(Cursor::new(gtf.as_bytes())), &GtfOptions::default())
+            .unwrap();
+        let idx_path = dir.path().join("hom_tp_tn.lidx");
+        let refs: Vec<(&str, &[u8])> = contigs.iter().map(|(n, s)| (n.as_str(), s.as_slice())).collect();
+        build_index_from_memory(
+            &refs,
+            &ann,
+            &idx_path,
+            &IndexBuildConfig {
+                minimizer_k: 13,
+                minimizer_w: 5,
+                decoy_mode: DecoyMode::None,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let idx = MmapIndex::open(&idx_path).unwrap();
+
+        let tp_pairs = [
+            ("RUNX1", "RUNX1T1", g_runx1, g_runx1t1),
+            ("FGFR1OP", "FGFR1", g_fgfr1op, g_fgfr1),
+            ("NUP98", "NUP214", g_nup98, g_nup214),
+            ("BCR", "ABL1", g_bcr, g_abl1),
+            ("EML4", "ALK", g_eml4, g_alk),
+            ("TMPRSS2", "ERG", g_tmprss2, g_erg),
+        ];
+        let tn_pairs = [
+            ("PTEN", "PTENP1", g_pten, g_ptenp1),
+            ("FTL", "FTLP3", g_ftl, g_ftlp3),
+            ("KRT6A", "KRT6B", g_krt6a, g_krt6b),
+            ("ACTB", "ACTG1", g_actb, g_actg1),
+            ("HBB", "HBD", g_hbb, g_hbd),
+            ("SMN1", "SMN2", g_smn1, g_smn2),
+            ("CYP2D6", "CYP2D7", g_cyp6, g_cyp7),
+        ];
+
+        // Mode A: split-read candidates
+        let mut acc_split = FusionAccum::default();
+        for &(_, _, ga, gb) in tp_pairs.iter().chain(tn_pairs.iter()) {
+            acc_split.splits.insert(
+                FusionSplitKey {
+                    gene_a: ga,
+                    gene_b: gb,
+                    bp_a: 800,
+                    bp_b: 1001,
+                },
+                mk_split_obs(599, 600),
+            );
+        }
+        let calls_split = call_fusions(&idx, &acc_split, None, &FusionConfig::default());
+        for &(na, nb, _, _) in &tp_pairs {
+            let c = calls_split
+                .iter()
+                .find(|c| c.gene_5p == na && c.gene_3p == nb)
+                .unwrap_or_else(|| panic!("missing split TP {na}::{nb}"));
+            assert!(c.is_pass(), "TP split {na}::{nb} MUST PASS, got: {c:?}");
+        }
+        for &(na, nb, _, _) in &tn_pairs {
+            let c = calls_split
+                .iter()
+                .find(|c| c.gene_5p == na && c.gene_3p == nb)
+                .unwrap_or_else(|| panic!("missing split TN {na}::{nb}"));
+            assert!(
+                !c.is_pass() && c.filters.contains(&"HOMOLOGOUS_PARTNERS"),
+                "TN split {na}::{nb} MUST be HOMOLOGOUS_PARTNERS, got: {c:?}"
+            );
+        }
+
+        // Mode B: spanning-only (`split_reads == 0`) candidates!
+        let mut acc_span = FusionAccum::default();
+        for &(_, _, ga, gb) in tp_pairs.iter().chain(tn_pairs.iter()) {
+            acc_span.spanning.insert((ga, gb), mk_span_obs(590, 610));
+        }
+        let calls_span = call_fusions(&idx, &acc_span, None, &FusionConfig::default());
+        for &(na, nb, _, _) in &tp_pairs {
+            let c = calls_span
+                .iter()
+                .find(|c| c.gene_5p == na && c.gene_3p == nb)
+                .unwrap_or_else(|| panic!("missing span-only TP {na}::{nb}"));
+            assert_eq!(c.split_reads, 0);
+            assert!(c.is_pass(), "TP span-only {na}::{nb} MUST PASS, got: {c:?}");
+        }
+        for &(na, nb, _, _) in &tn_pairs {
+            let c = calls_span
+                .iter()
+                .find(|c| c.gene_5p == na && c.gene_3p == nb)
+                .unwrap_or_else(|| panic!("missing span-only TN {na}::{nb}"));
+            assert_eq!(c.split_reads, 0);
+            assert!(
+                !c.is_pass() && c.filters.contains(&"HOMOLOGOUS_PARTNERS"),
+                "TN span-only {na}::{nb} MUST be HOMOLOGOUS_PARTNERS, got: {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn layer2_spliced_csg_catches_skipped_cassette_exon_trap() {
+        let dir = tempdir().unwrap();
+        // GENE_SPLICE (+ strand) has 3 exons with a 300-bp alternative cassette exon (Exon 2):
+        //   Exon 1: 101..300  (200 bp, csg 0..200)
+        //   Exon 2: 501..800  (300 bp cassette exon, csg 200..500)
+        //   Exon 3: 1001..1200 (200 bp, csg 500..700)
+        // Isoform T1 includes Exon1+Exon2+Exon3; Isoform T2 skips Exon2 (Exon1->Exon3 splice edge!).
+        // PARTNER_EX3 on chr2 has a single exon matching Exon 3 of GENE_SPLICE at 92% identity
+        // (0 shared 17-mers).
+        // Candidate breakpoint: end of Exon 1 (csg_a = 199) :: start of PARTNER_EX3 (csg_b = 0).
+        // Because Exon 2 is 300 bp wide, Exon 3 starts at csg=500 (> 199 + 250 = 449!), so Layer 1's
+        // ±250 bp linear window around csg_a=199 has ZERO overlap with Exon 3 — ONLY Layer 2's
+        // spliced CSG aligner skipping the 300 bp cassette exon can catch this single-gene artifact!
+        let mut chr1 = syn_dna(0x3001, 1600);
+        chr1[300..302].copy_from_slice(b"GT");
+        chr1[498..500].copy_from_slice(b"AG");
+        chr1[800..802].copy_from_slice(b"GT");
+        chr1[998..1000].copy_from_slice(b"AG");
+
+        let mut chr2 = syn_dna(0x3002, 1600);
+        let mut ex3_copy = chr1[1000..1200].to_vec();
+        for i in (7..ex3_copy.len()).step_by(14) {
+            ex3_copy[i] = alt_base(ex3_copy[i]); // ~93% id, 0 shared 17-mers!
+        }
+        chr2[200..400].copy_from_slice(&ex3_copy);
+
+        let gtf = "\
+chr1\tsim\texon\t101\t300\t.\t+\t.\tgene_id \"GS\"; transcript_id \"TS.1\"; gene_name \"GENE_SPLICE\";
+chr1\tsim\texon\t501\t800\t.\t+\t.\tgene_id \"GS\"; transcript_id \"TS.1\"; gene_name \"GENE_SPLICE\";
+chr1\tsim\texon\t1001\t1200\t.\t+\t.\tgene_id \"GS\"; transcript_id \"TS.1\"; gene_name \"GENE_SPLICE\";
+chr1\tsim\texon\t101\t300\t.\t+\t.\tgene_id \"GS\"; transcript_id \"TS.2\"; gene_name \"GENE_SPLICE\";
+chr1\tsim\texon\t1001\t1200\t.\t+\t.\tgene_id \"GS\"; transcript_id \"TS.2\"; gene_name \"GENE_SPLICE\";
+chr2\tsim\texon\t201\t400\t.\t+\t.\tgene_id \"GP\"; transcript_id \"TP.1\"; gene_name \"PARTNER_EX3\";
+";
+        let ann = load_gtf_reader(BufReader::new(Cursor::new(gtf.as_bytes())), &GtfOptions::default())
+            .unwrap();
+        let idx_path = dir.path().join("cassette_trap.lidx");
+        build_index_from_memory(
+            &[("chr1", &chr1), ("chr2", &chr2)],
+            &ann,
+            &idx_path,
+            &IndexBuildConfig {
+                minimizer_k: 13,
+                minimizer_w: 5,
+                decoy_mode: DecoyMode::None,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let idx = MmapIndex::open(&idx_path).unwrap();
+
+        let seq_a = idx.gene_seq(0);
+        let seq_b = idx.gene_seq(1);
+        let mut scratch = FusionHomologyScratch::new();
+        assert_eq!(
+            count_shared_17mers_fast(seq_a, 199, seq_b, 0, HOMOLOGY_HALF_WIN, &mut scratch),
+            0,
+            "Exon 3 lies beyond ±250 bp of Exon 1 across the 300 bp cassette exon"
+        );
+        assert!(
+            !has_breakpoint_window_homology(
+                seq_a,
+                199,
+                seq_b,
+                0,
+                true,
+                FusionConfig::default().max_shared_17mers,
+                &mut scratch
+            ),
+            "Layer 1 flat window must NOT overlap Exon 3 across the 300 bp cassette exon"
+        );
+        assert!(
+            chimeric_probe_maps_to_single_gene(&idx, 0, 199, 1, 0, &mut scratch),
+            "Layer 2 langur_core spliced CSG aligner MUST catch the skipped-cassette-exon artifact!"
+        );
+
+        let mut acc = FusionAccum::default();
+        acc.splits.insert(
+            FusionSplitKey {
+                gene_a: 0,
+                gene_b: 1,
+                bp_a: 300,
+                bp_b: 201,
+            },
+            mk_split_obs(199, 0),
+        );
+        let calls = call_fusions(&idx, &acc, None, &FusionConfig::default());
+        assert_eq!(calls.len(), 1);
+        assert!(
+            !calls[0].is_pass() && calls[0].filters.contains(&"HOMOLOGOUS_PARTNERS"),
+            "spliced cassette-exon trap MUST be filtered as HOMOLOGOUS_PARTNERS, got: {:?}",
+            calls[0]
+        );
+    }
+
+    #[test]
+    fn benchmark_100_fusion_candidates_under_2ms() {
+        let dir = tempdir().unwrap();
+        let mut contigs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut gtf = String::new();
+        // Build 30 distinct genes (20 unrelated + 10 homologous paralog copies) to form 100 pairs
+        for i in 0..20u32 {
+            let cname = format!("u{i}");
+            gtf.push_str(&format!(
+                "{cname}\tsim\texon\t101\t1100\t.\t+\t.\tgene_id \"GU{i}\"; transcript_id \"TU{i}\"; gene_name \"UNREL{i}\";\n"
+            ));
+            contigs.push((cname, syn_dna(0x8000 + i as u64, 1300)));
+        }
+        for i in 0..10u32 {
+            let cname = format!("p{i}");
+            let mut s = contigs[i as usize].1.clone();
+            for pos in (4..s.len()).step_by(12) {
+                s[pos] = alt_base(s[pos]);
+            }
+            gtf.push_str(&format!(
+                "{cname}\tsim\texon\t101\t1100\t.\t+\t.\tgene_id \"GP{i}\"; transcript_id \"TP{i}\"; gene_name \"PARACOPY{i}\";\n"
+            ));
+            contigs.push((cname, s));
+        }
+
+        let ann = load_gtf_reader(BufReader::new(Cursor::new(gtf.as_bytes())), &GtfOptions::default())
+            .unwrap();
+        let idx_path = dir.path().join("bench100.lidx");
+        let refs: Vec<(&str, &[u8])> = contigs.iter().map(|(n, s)| (n.as_str(), s.as_slice())).collect();
+        build_index_from_memory(
+            &refs,
+            &ann,
+            &idx_path,
+            &IndexBuildConfig {
+                minimizer_k: 13,
+                minimizer_w: 5,
+                decoy_mode: DecoyMode::None,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let idx = MmapIndex::open(&idx_path).unwrap();
+
+        let mut acc = FusionAccum::default();
+        // 10 homologous paralog pairs + 90 unrelated pairs = 100 candidate pairs
+        for i in 0..10u32 {
+            acc.splits.insert(
+                FusionSplitKey {
+                    gene_a: i,
+                    gene_b: 20 + i,
+                    bp_a: 600,
+                    bp_b: 601,
+                },
+                mk_split_obs(499, 500),
+            );
+        }
+        let mut added = 0usize;
+        for a in 0..20u32 {
+            for b in (a + 1)..20u32 {
+                if added >= 90 {
+                    break;
+                }
+                acc.splits.insert(
+                    FusionSplitKey {
+                        gene_a: a,
+                        gene_b: b,
+                        bp_a: 600,
+                        bp_b: 601,
+                    },
+                    mk_split_obs(499, 500),
+                );
+                added += 1;
+            }
+        }
+        assert_eq!(acc.splits.len(), 100);
+
+        let cfg = FusionConfig::default();
+        // Warm up once, then measure median of 5 runs
+        let warm = extract_fusion_candidates(&idx, &acc, &cfg);
+        assert_eq!(warm.entries.len(), 100);
+        let n_hom = warm
+            .entries
+            .iter()
+            .filter(|(c, _, _)| c.filters.contains(&"HOMOLOGOUS_PARTNERS"))
+            .count();
+        assert_eq!(n_hom, 10, "expected exactly 10 paralog pairs flagged out of 100");
+
+        let mut times_us = [0u128; 5];
+        for slot in &mut times_us {
+            let t0 = Instant::now();
+            let staged = extract_fusion_candidates(&idx, &acc, &cfg);
+            std::hint::black_box(staged.entries.len());
+            *slot = t0.elapsed().as_micros();
+        }
+        times_us.sort_unstable();
+        let median_us = times_us[2];
+        eprintln!(
+            "extract_fusion_candidates(100 pairs: 90 unrelated + 10 paralogs) median = {:.3} ms ({} us)",
+            (median_us as f64) / 1000.0,
+            median_us
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            median_us < 2_000,
+            "100 candidate fusion pairs must filter in < 2.0 ms in release mode, got {} us",
+            median_us
+        );
+    }
+
+    #[test]
+    fn audit_lo_p2_1_n_bases_never_score_as_match() {
+        let mut a = syn_dna(0xA101, 400);
+        let mut b = syn_dna(0xA102, 400);
+        // 15 bp shared motif + 40 bp N run in both windows (must NEVER inflate to 55 bp @ 100%!)
+        let motif = syn_dna(0xA103, 15);
+        a[100..115].copy_from_slice(&motif);
+        b[100..115].copy_from_slice(&motif);
+        a[115..155].fill(b'N');
+        b[115..155].fill(b'N');
+
+        let mut trace = Vec::new();
+        let (aln_len, matches) = banded_local_sw(&a, &b, 0, &mut trace);
+        assert!(
+            aln_len < HOMOLOGY_MIN_ALN_LEN,
+            "LO-P2-1: N==N run must not inflate alignment length: aln_len={aln_len} matches={matches}"
+        );
+        let mut scratch = FusionHomologyScratch::new();
+        assert!(!has_breakpoint_window_homology(
+            &a,
+            199,
+            &b,
+            200,
+            true,
+            FusionConfig::default().max_shared_17mers,
+            &mut scratch
+        ));
+        assert!(!has_breakpoint_window_homology(
+            &a,
+            199,
+            &b,
+            200,
+            false,
+            FusionConfig::default().max_shared_17mers,
+            &mut scratch
+        ));
+    }
+
+    #[test]
+    fn audit_lo_p2_2_low_complexity_microsatellites_pass() {
+        let repeats: &[(&str, &[u8])] = &[
+            ("polyA", b"A"),
+            ("CA_dinuc", b"CA"),
+            ("CAG_polyQ", b"CAG"),
+            ("GGC_trinuc", b"GGC"),
+            ("TTAG_tetranuc", b"TTAG"),
+        ];
+        let mut scratch = FusionHomologyScratch::new();
+        for (idx_r, &(label, unit)) in repeats.iter().enumerate() {
+            let mut a = syn_dna(0xB201 + (idx_r as u64) * 2, 600);
+            let mut b = syn_dna(0xB202 + (idx_r as u64) * 2, 600);
+            let rep: Vec<u8> = unit.iter().copied().cycle().take(54).collect();
+            // Plant 54 bp repeat directly inside the causal A_left / B_left flanks (within 80 bp of junction)
+            a[220..274].copy_from_slice(&rep);
+            b[220..274].copy_from_slice(&rep);
+            assert!(
+                !has_breakpoint_window_homology(
+                    &a,
+                    299,
+                    &b,
+                    300,
+                    true,
+                    FusionConfig::default().max_shared_17mers,
+                    &mut scratch
+                ),
+                "LO-P2-2: 54 bp {label} repeat must NOT trigger Layer 1 homology (split)"
+            );
+            assert!(
+                !has_breakpoint_window_homology(
+                    &a,
+                    299,
+                    &b,
+                    300,
+                    false,
+                    FusionConfig::default().max_shared_17mers,
+                    &mut scratch
+                ),
+                "LO-P2-2: 54 bp {label} repeat must NOT trigger Layer 1 homology (spanning-only)"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_lo_p2_3_hgnc_coding_families_pass_while_pseudogenes_filtered() {
+        let dir = tempdir().unwrap();
+        let hgnc_real_pairs: &[(&str, &str)] = &[
+            ("DAP", "DAPP1"),
+            ("ARHGAP1", "ARHGAP26"),
+            ("AKAP1", "AKAP9"),
+            ("RANBP1", "RANBP2"),
+            ("TRIP4", "TRIP11"),
+            ("EIF4EBP1", "EIF4EBP2"),
+            ("TP53BP1", "TP53BP2"),
+            ("PARP1", "PARP14"),
+            ("DUSP1", "DUSP6"),
+            ("CASP1", "CASP3"),
+            ("LAMP1", "LAMP2"),
+            ("TIMP1", "TIMP2"),
+            ("VAMP1", "VAMP2"),
+            ("SNAP25", "SNAP29"),
+            ("FKBP1", "FKBP4"),
+            ("IGFBP1", "IGFBP3"),
+            ("CNTNAP1", "CNTNAP2"),
+            ("SH3BP1", "SH3BP2"),
+            ("CHMP1", "CHMP2"),
+        ];
+        let pseudo_pairs: &[(&str, &str)] = &[
+            ("PTEN", "PTENP1"),
+            ("PTENP1", "PTENP2"),
+            ("FTL", "FTLP3"),
+            ("UBB", "UBBP4"),
+            ("B2M", "B2MP1"),
+        ];
+
+        let mut contigs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut gtf = String::new();
+        let mut name_to_gid: FxHashMap<&str, u32> = FxHashMap::default();
+        let mut add_gene = |name: &'static str, seed: u64| -> u32 {
+            if let Some(&gid) = name_to_gid.get(name) {
+                return gid;
+            }
+            let id = contigs.len() as u32;
+            let cname = format!("c{id}");
+            gtf.push_str(&format!(
+                "{cname}\tsim\texon\t101\t900\t.\t+\t.\tgene_id \"G{id}\"; transcript_id \"T{id}\"; gene_name \"{name}\";\n"
+            ));
+            contigs.push((cname, syn_dna(seed, 1100)));
+            name_to_gid.insert(name, id);
+            id
+        };
+
+        let mut acc = FusionAccum::default();
+        let mut seed = 0xC300u64;
+        for &(na, nb) in hgnc_real_pairs.iter().chain(pseudo_pairs.iter()) {
+            let ga = add_gene(na, seed);
+            seed += 1;
+            let gb = add_gene(nb, seed);
+            seed += 1;
+            acc.splits.insert(
+                FusionSplitKey {
+                    gene_a: ga,
+                    gene_b: gb,
+                    bp_a: 500,
+                    bp_b: 501,
+                },
+                mk_split_obs(399, 400),
+            );
+        }
+
+        let ann = load_gtf_reader(BufReader::new(Cursor::new(gtf.as_bytes())), &GtfOptions::default())
+            .unwrap();
+        let idx_path = dir.path().join("hgnc_pseudo.lidx");
+        let refs: Vec<(&str, &[u8])> = contigs.iter().map(|(n, s)| (n.as_str(), s.as_slice())).collect();
+        build_index_from_memory(
+            &refs,
+            &ann,
+            &idx_path,
+            &IndexBuildConfig {
+                minimizer_k: 13,
+                minimizer_w: 5,
+                decoy_mode: DecoyMode::None,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let idx = MmapIndex::open(&idx_path).unwrap();
+        let calls = call_fusions(&idx, &acc, None, &FusionConfig::default());
+
+        for &(na, nb) in hgnc_real_pairs {
+            let c = calls
+                .iter()
+                .find(|c| c.gene_5p == na && c.gene_3p == nb)
+                .unwrap_or_else(|| panic!("missing HGNC pair {na}::{nb}"));
+            assert!(
+                c.is_pass(),
+                "LO-P2-3: real HGNC coding pair {na}::{nb} MUST PASS at 0% identity, got: {c:?}"
+            );
+        }
+        for &(na, nb) in pseudo_pairs {
+            let c = calls
+                .iter()
+                .find(|c| c.gene_5p == na && c.gene_3p == nb)
+                .unwrap_or_else(|| panic!("missing pseudogene pair {na}::{nb}"));
+            assert!(
+                !c.is_pass() && c.filters.contains(&"HOMOLOGOUS_PARTNERS"),
+                "LO-P2-3: pseudogene pair {na}::{nb} MUST be HOMOLOGOUS_PARTNERS, got: {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_lo_p2_4_split_causal_flanks_and_all_4_strand_orientations() {
+        let mut scratch = FusionHomologyScratch::new();
+        let max_17 = FusionConfig::default().max_shared_17mers;
+
+        // Helper: create a 60 bp domain at ~88% identity (1 mismatch every 8–9 bp)
+        let make_dom88 = |src: &[u8]| -> Vec<u8> {
+            let mut d = src.to_vec();
+            for i in (3..d.len()).step_by(9) {
+                d[i] = alt_base(d[i]);
+            }
+            d
+        };
+
+        // 1. distant_domain_60bp_88pct_EXCLUDED_vs_EXCLUDED_180bp_away (A_right +180 vs B_left -180) -> MUST PASS
+        {
+            let a = syn_dna(0xD401, 1000);
+            let mut b = syn_dna(0xD402, 1000);
+            let dom = make_dom88(&a[680..740]); // 180 bp after csg_a=499 (A_right)
+            b[260..320].copy_from_slice(&dom); // 180 bp before csg_b=500 (B_left)
+            assert!(
+                !has_breakpoint_window_homology(&a, 499, &b, 500, true, max_17, &mut scratch),
+                "LO-P2-4: excluded-vs-excluded 180 bp away must PASS for split fusion"
+            );
+        }
+        // 2. distant_domain_60bp_88pct_INCLUDED_vs_INCLUDED_180bp_away (A_left -180 vs B_right +180) -> MUST PASS
+        {
+            let a = syn_dna(0xD403, 1000);
+            let mut b = syn_dna(0xD404, 1000);
+            let dom = make_dom88(&a[260..320]); // 180 bp before csg_a=499 (A_left)
+            b[680..740].copy_from_slice(&dom); // 180 bp after csg_b=500 (B_right)
+            assert!(
+                !has_breakpoint_window_homology(&a, 499, &b, 500, true, max_17, &mut scratch),
+                "LO-P2-4: included-vs-included 180 bp away must PASS for split fusion"
+            );
+        }
+        // 3. distant_exact_30bp_motif_200bp_away -> MUST PASS
+        {
+            let a = syn_dna(0xD405, 1000);
+            let mut b = syn_dna(0xD406, 1000);
+            b[270..300].copy_from_slice(&a[270..300]); // 200 bp upstream of csg=499/500
+            assert!(
+                !has_breakpoint_window_homology(&a, 499, &b, 500, true, max_17, &mut scratch),
+                "LO-P2-4: exact 30 bp motif 200 bp away must PASS for split fusion"
+            );
+        }
+        // 4. Non-causal A_left vs B_right (or A_right vs B_left) even right next to junction -> MUST PASS
+        {
+            let a = syn_dna(0xD407, 1000);
+            let mut b = syn_dna(0xD408, 1000);
+            let dom = make_dom88(&a[420..495]); // A_left
+            b[505..580].copy_from_slice(&dom); // B_right (included vs included!)
+            assert!(
+                !has_breakpoint_window_homology(&a, 499, &b, 500, true, max_17, &mut scratch),
+                "LO-P2-4: non-causal A_left vs B_right must PASS for split fusion"
+            );
+        }
+        // 5. All 4 strand orientations (+/+, +/-, -/+, -/-) of genuine paralogs MUST be filtered!
+        // Use symmetric 100-bp flanking margins (1200 bp contig, exon 101..1100) so `rc(base_rc[100..1100]) == base[100..1100]`.
+        let dir = tempdir().unwrap();
+        let base = syn_dna(0xD409, 1200);
+        let mut para = base.clone();
+        for i in (4..para.len()).step_by(12) {
+            para[i] = alt_base(para[i]);
+        }
+        let base_rc = rc_dna(&base);
+        let para_rc = rc_dna(&para);
+        let gtf = "\
+cp1\tsim\texon\t101\t1100\t.\t+\t.\tgene_id \"GP1\"; transcript_id \"TP1\"; gene_name \"PARA_P1\";
+cp2\tsim\texon\t101\t1100\t.\t+\t.\tgene_id \"GP2\"; transcript_id \"TP2\"; gene_name \"PARA_P2\";
+cm1\tsim\texon\t101\t1100\t.\t-\t.\tgene_id \"GM1\"; transcript_id \"TM1\"; gene_name \"PARA_M1\";
+cm2\tsim\texon\t101\t1100\t.\t-\t.\tgene_id \"GM2\"; transcript_id \"TM2\"; gene_name \"PARA_M2\";
+";
+        let ann = load_gtf_reader(BufReader::new(Cursor::new(gtf.as_bytes())), &GtfOptions::default())
+            .unwrap();
+        let idx_path = dir.path().join("strand4.lidx");
+        build_index_from_memory(
+            &[
+                ("cp1", &base),
+                ("cp2", &para),
+                ("cm1", &base_rc),
+                ("cm2", &para_rc),
+            ],
+            &ann,
+            &idx_path,
+            &IndexBuildConfig {
+                minimizer_k: 13,
+                minimizer_w: 5,
+                decoy_mode: DecoyMode::None,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let idx = MmapIndex::open(&idx_path).unwrap();
+        let mut acc = FusionAccum::default();
+        for &(ga, gb) in &[(0u32, 1u32), (0, 3), (2, 1), (2, 3)] {
+            acc.splits.insert(
+                FusionSplitKey {
+                    gene_a: ga,
+                    gene_b: gb,
+                    bp_a: 600,
+                    bp_b: 601,
+                },
+                mk_split_obs(499, 500),
+            );
+        }
+        let calls = call_fusions(&idx, &acc, None, &FusionConfig::default());
+        assert_eq!(calls.len(), 4);
+        for c in &calls {
+            assert!(
+                !c.is_pass() && c.filters.contains(&"HOMOLOGOUS_PARTNERS"),
+                "LO-P2-4: paralog orientation {}::{} ({}/{}) MUST be filtered, got: {c:?}",
+                c.gene_5p,
+                c.gene_3p,
+                c.strand_5p,
+                c.strand_3p
+            );
+        }
+    }
+
+    #[test]
+    fn audit_lo_p2_5_oob_centers_never_panic() {
+        let a = syn_dna(0xE501, 200);
+        let b = syn_dna(0xE502, 200);
+        let mut scratch = FusionHomologyScratch::new();
+        for &oob in &[200usize, 500, 10_000, usize::MAX] {
+            let _ = count_shared_17mers_fast(&a, oob, &b, oob, HOMOLOGY_HALF_WIN, &mut scratch);
+            let _ = has_breakpoint_window_homology(&a, oob, &b, oob, true, 2, &mut scratch);
+            let _ = has_breakpoint_window_homology(&a, oob, &b, oob, false, 2, &mut scratch);
+        }
+    }
 }

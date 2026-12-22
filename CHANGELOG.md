@@ -4,6 +4,16 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-22
+
+### Added & Improved
+- **Two-Layer Sequence Homology Fusion Paralog Filter (`fusion.rs`, `< 0.4 ms` / 100 candidate pairs):**
+  - **Layer 1 (Breakpoint-Window Seed-and-Extend Banded Local SW):** Single-pass canonical palindromic codon-wobble spaced-seed (`11011011011011`, span 14, weight 10) in an L1-resident flat linear-probing table probing both forward and reverse-complement orientations, paired with narrow banded affine-gap local Smith-Waterman (`HB = 12`, `aligned_len >= 45`, `identity >= 84%`) catching paralogs across coding wobble mismatches, indels, and inverted orientations (`ACTB::ACTG1`, `HBB::HBD`, `KRT6A::KRT6B`, `SMN1::SMN2`, `CYP2D6::CYP2D7`) in both split and spanning-only modes.
+  - **Low-complexity, `N`-base, causal-flank, and bounds hardening:** `N`/`n` bases score `0` and never inflate aligned length/matches; zero-extra-pass `base_cnt` + 64-bit `trimer_mask` filtering rejects homopolymers and 2–6 bp microsatellites (`poly-A`, `(CA)_n`, `(CAG)_n`, `(GGC)_n`, `(TTAG)_n`); split-read Layer 1 compares only causally artifact-producing `±150 bp` breakpoint flanks (`A_left vs B_left` and `A_right vs B_right`) while spanning-only keeps symmetric `±250 bp`; clamped centers and saturating arithmetic prevent OOB panics.
+  - **Layer 2 (Spliced CSG Chimeric Probe):** Synthesizes the `~100 bp` (`±50 bp`) 5'→3' chimeric junction probe on split candidates and scores it via `langur_core`'s spliced CSG aligner (`align_single_read`), catching single-gene alternative cassette-exon / spliced-paralog artifacts that defeat flat linear DP.
+  - **Index-Verified Pseudogene Guard:** Replaced brittle symbol-prefix / stem heuristics with a compact `is_pseudogene_pair` guard that preserves 19 real HGNC protein-coding gene families (`DAP::DAPP1`, `ARHGAP1::ARHGAP26`, `AKAP1::AKAP9`, `PARP1::PARP14`, `CASP1::CASP3`, etc.) and clinical oncogenic fusions (`RUNX1::RUNX1T1`, `FGFR1OP::FGFR1`, `NUP98::NUP214`, `BCR::ABL1`, `EML4::ALK`, `TMPRSS2::ERG`) while filtering explicit pseudogenes (`PTEN::PTENP1`, `PTENP1::PTENP2`, `FTL::FTLP3`, `UBB::UBBP4`, `B2M::B2MP1`).
+- **Dependencies:** Updated `genomics-core`, `genomics-anno`, and `genomics-qc` to `0.4.5` (`langur-core` `1.8.7`, `default-features = false`).
+
 ## [0.4.6] - 2026-12-22
 
 ### Fixed & Improved
