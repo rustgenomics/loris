@@ -33,7 +33,7 @@ use crate::fusion::{
 };
 use crate::indel::{
     alignment_needs_indel_realign, anchor_from_alignment, realign_oriented_read_for_indels,
-    realign_oriented_read_for_indels_min_score, IndelKey, IndelObs, IndelScratch,
+    realign_oriented_read_for_indels_min_score, CigarOp, IndelKey, IndelObs, IndelScratch,
 };
 use crate::io::{
     recommended_pool_capacity, BoundedWorkQueue, PairedQualFastqReader, QualFastqChunk,
@@ -2905,16 +2905,332 @@ struct MateCsgSpan {
     mismatches: u32,
 }
 
-/// Collect ungapped CSG-aligned spans for `aln`.
+/// Margin (bp) masked on each side of a gap inside a gapped segment's `CigarOp::M` blocks
+/// so gap-edge misalignment noise never leaks into SNV/ASE/depth pileup.
+const GAPPED_SEG_GAP_MARGIN: usize = 2;
+
+/// Reusable scratch buffers for [`align_gapped_seg_cigar`], persisted inside [`WorkerState`] so
+/// gapped segments incur zero per-read heap allocations.
+#[derive(Default)]
+pub(crate) struct GappedCigarScratch {
+    prev_m: Vec<i32>,
+    prev_d: Vec<i32>,
+    prev_i: Vec<i32>,
+    cur_m: Vec<i32>,
+    cur_d: Vec<i32>,
+    cur_i: Vec<i32>,
+    trace: Vec<u8>,
+}
+
+/// Global banded affine-gap DP aligning `qry[0..qlen]` to `ref_s[0..rlen]` for a single gapped
+/// `AlignSeg` (`seg.indels > 0 || seg.ref_len != seg.read_len`). Runs only on `< 0.5%` of reads.
+fn align_gapped_seg_cigar(
+    qry: &[u8],
+    ref_s: &[u8],
+    dp: &mut GappedCigarScratch,
+) -> SmallVec<[CigarOp; 8]> {
+    let qlen_full = qry.len();
+    let rlen_full = ref_s.len();
+    if qlen_full == 0 || rlen_full == 0 {
+        return SmallVec::new();
+    }
+
+    // Trim identical prefix/suffix outside a 4-bp guard band so single-indel segments collapse
+    // from full read length (~150 bp) down to ~9 bp for the affine-gap DP.
+    let min_len = qlen_full.min(rlen_full);
+    let mut pref = 0usize;
+    while pref < min_len && qry[pref] == ref_s[pref] {
+        pref += 1;
+    }
+    let rem_min = min_len - pref;
+    let mut suff = 0usize;
+    while suff < rem_min && qry[qlen_full - 1 - suff] == ref_s[rlen_full - 1 - suff] {
+        suff += 1;
+    }
+    let trim_p = pref.saturating_sub(4);
+    let trim_s = suff.saturating_sub(4);
+    let qry = &qry[trim_p..qlen_full - trim_s];
+    let ref_s = &ref_s[trim_p..rlen_full - trim_s];
+    let qlen = qry.len();
+    let rlen = ref_s.len();
+    if qlen == 0 || rlen == 0 {
+        let mut ops: SmallVec<[CigarOp; 8]> = SmallVec::new();
+        if trim_p > 0 {
+            ops.push(CigarOp::M(trim_p as u32));
+        }
+        if qlen > 0 {
+            ops.push(CigarOp::I(qlen as u32));
+        } else if rlen > 0 {
+            ops.push(CigarOp::D(rlen as u32));
+        }
+        if trim_s > 0 {
+            if let Some(CigarOp::M(m)) = ops.last_mut() {
+                *m += trim_s as u32;
+            } else {
+                ops.push(CigarOp::M(trim_s as u32));
+            }
+        }
+        return ops;
+    }
+
+    let hb = qlen.abs_diff(rlen).saturating_add(8).max(12);
+    let bw = 2 * hb + 1;
+    let neg_inf: i32 = -1_000_000;
+
+    let ensure_row = |v: &mut Vec<i32>, len: usize, val: i32| {
+        if v.len() < len {
+            v.resize(len, val);
+        }
+        v[..len].fill(val);
+    };
+    ensure_row(&mut dp.prev_m, bw, neg_inf);
+    ensure_row(&mut dp.prev_d, bw, neg_inf);
+    ensure_row(&mut dp.prev_i, bw, neg_inf);
+    if dp.cur_m.len() < bw {
+        dp.cur_m.resize(bw, neg_inf);
+    }
+    if dp.cur_d.len() < bw {
+        dp.cur_d.resize(bw, neg_inf);
+    }
+    if dp.cur_i.len() < bw {
+        dp.cur_i.resize(bw, neg_inf);
+    }
+    let trace_need = (qlen + 1) * bw;
+    if dp.trace.len() < trace_need {
+        dp.trace.resize(trace_need, 0);
+    }
+
+    let mut prev_m = &mut dp.prev_m[..bw];
+    let mut prev_d = &mut dp.prev_d[..bw];
+    let mut prev_i = &mut dp.prev_i[..bw];
+    let mut cur_m = &mut dp.cur_m[..bw];
+    let mut cur_d = &mut dp.cur_d[..bw];
+    let mut cur_i = &mut dp.cur_i[..bw];
+    let trace = &mut dp.trace[..trace_need];
+
+    prev_m[hb] = 0;
+    for j in 1..=hb.min(rlen) {
+        prev_d[hb + j] = -6 - ((j as i32) - 1);
+        trace[hb + j] = if j > 1 { 1 << 2 } else { 0 };
+    }
+
+    for i in 1..=qlen {
+        cur_m.fill(neg_inf);
+        cur_d.fill(neg_inf);
+        cur_i.fill(neg_inf);
+        let row_off = i * bw;
+        let qb = qry[i - 1];
+        let j_lo = i.saturating_sub(hb);
+        let j_hi = (i + hb).min(rlen);
+        for j in j_lo..=j_hi {
+            let off = j + hb - i;
+            let mut tb = 0u8;
+
+            // I(i, j): gap in ref (consume query base i-1), comes from (i-1, j) => prev off = off + 1
+            if off + 1 < bw {
+                let open_i = prev_m[off + 1] - 6;
+                let ext_i = prev_i[off + 1] - 1;
+                if ext_i >= open_i {
+                    cur_i[off] = ext_i;
+                    tb |= 1 << 3;
+                } else {
+                    cur_i[off] = open_i;
+                }
+            }
+
+            // D(i, j): gap in query (consume ref base j-1), comes from (i, j-1) => cur off = off - 1
+            if j > 0 && off > 0 {
+                let open_d = cur_m[off - 1] - 6;
+                let ext_d = cur_d[off - 1] - 1;
+                if ext_d >= open_d {
+                    cur_d[off] = ext_d;
+                    tb |= 1 << 2;
+                } else {
+                    cur_d[off] = open_d;
+                }
+            }
+
+            // M(i, j): align qry[i-1] with ref_s[j-1], comes from (i-1, j-1) => prev off = off
+            if j > 0 {
+                let rb = ref_s[j - 1];
+                let sub = if qb == rb {
+                    2
+                } else if qb == b'N' || rb == b'N' {
+                    0
+                } else {
+                    -4
+                };
+                let mut best = prev_m[off];
+                let mut src = 0u8;
+                if prev_d[off] > best {
+                    best = prev_d[off];
+                    src = 1;
+                }
+                if prev_i[off] > best {
+                    best = prev_i[off];
+                    src = 2;
+                }
+                cur_m[off] = best + sub;
+                tb |= src;
+            }
+            trace[row_off + off] = tb;
+        }
+        std::mem::swap(&mut prev_m, &mut cur_m);
+        std::mem::swap(&mut prev_d, &mut cur_d);
+        std::mem::swap(&mut prev_i, &mut cur_i);
+    }
+
+    let end_off = rlen + hb - qlen;
+    if end_off >= bw {
+        return SmallVec::new();
+    }
+    let mut state = 0u8;
+    let mut best_end = prev_m[end_off];
+    if prev_d[end_off] > best_end {
+        best_end = prev_d[end_off];
+        state = 1;
+    }
+    if prev_i[end_off] > best_end {
+        state = 2;
+    }
+
+    let mut ops_rev: SmallVec<[CigarOp; 8]> = SmallVec::new();
+    if trim_s > 0 {
+        ops_rev.push(CigarOp::M(trim_s as u32));
+    }
+    let mut ci = qlen;
+    let mut cj = rlen;
+    while ci > 0 || cj > 0 {
+        let off = cj + hb - ci;
+        let tb = trace[ci * bw + off];
+        let op = match state {
+            0 => {
+                if ci == 0 || cj == 0 {
+                    break;
+                }
+                state = tb & 3;
+                ci -= 1;
+                cj -= 1;
+                CigarOp::M(1)
+            }
+            1 => {
+                if cj == 0 {
+                    break;
+                }
+                state = if (tb & (1 << 2)) != 0 { 1 } else { 0 };
+                cj -= 1;
+                CigarOp::D(1)
+            }
+            _ => {
+                if ci == 0 {
+                    break;
+                }
+                state = if (tb & (1 << 3)) != 0 { 2 } else { 0 };
+                ci -= 1;
+                CigarOp::I(1)
+            }
+        };
+        if let Some(last) = ops_rev.last_mut() {
+            match (last, op) {
+                (CigarOp::M(a), CigarOp::M(b))
+                | (CigarOp::I(a), CigarOp::I(b))
+                | (CigarOp::D(a), CigarOp::D(b)) => {
+                    *a += b;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        ops_rev.push(op);
+    }
+    if trim_p > 0 {
+        if let Some(CigarOp::M(a)) = ops_rev.last_mut() {
+            *a += trim_p as u32;
+        } else {
+            ops_rev.push(CigarOp::M(trim_p as u32));
+        }
+    }
+    ops_rev.reverse();
+    ops_rev
+}
+
+/// Expand a gapped segment's `(qry, ref_s)` into trimmed `(q_off, r_off, len)` `CigarOp::M` blocks,
+/// skipping `gap_margin` bp on any side adjacent to an insertion or deletion.
+fn expand_gapped_seg_m_blocks(
+    qry: &[u8],
+    ref_s: &[u8],
+    gap_margin: usize,
+    dp: &mut GappedCigarScratch,
+) -> SmallVec<[(usize, usize, usize); 4]> {
+    let ops = align_gapped_seg_cigar(qry, ref_s, dp);
+    let mut out: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
+    let mut q_off = 0usize;
+    let mut r_off = 0usize;
+    for (idx_op, &op) in ops.iter().enumerate() {
+        match op {
+            CigarOp::M(len) => {
+                let len = len as usize;
+                let left_trim = if idx_op > 0 { gap_margin } else { 0 };
+                let right_trim = if idx_op + 1 < ops.len() { gap_margin } else { 0 };
+                if len > left_trim + right_trim {
+                    out.push((
+                        q_off + left_trim,
+                        r_off + left_trim,
+                        len - left_trim - right_trim,
+                    ));
+                }
+                q_off += len;
+                r_off += len;
+            }
+            CigarOp::I(len) => {
+                q_off += len as usize;
+            }
+            CigarOp::D(len) => {
+                r_off += len as usize;
+            }
+        }
+    }
+    out
+}
+
+/// Collect aligned CSG spans for `aln`, expanding any gapped segment (`seg.indels > 0` or
+/// `seg.ref_len != seg.read_len`) into gap-margin-trimmed `CigarOp::M` sub-blocks so SNVs,
+/// depths, and ASE counts near cis-indels are never dropped.
 ///
-/// Returns `(has_mismatches, all_exact)` where `all_exact` is `true` iff every emitted span has
-/// `seg.matches == seg.ref_len` (proving 100% `N`-free exact identity with `gene_seq`).
+/// Returns `(has_mismatches, all_exact)` where `all_exact` is `true` iff every emitted span is
+/// ungapped with `seg.matches == seg.ref_len` (proving 100% `N`-free exact identity with `gene_seq`).
 fn collect_ungapped_spans(
     nodes: &[langur_core::index::NodeRecord],
+    gene_seq: &[u8],
     aln: &ReadAlignment,
+    raw_seq: &[u8],
+    scratch_buf: &mut Vec<u8>,
+    gapped_scratch: &mut GappedCigarScratch,
     out: &mut SmallVec<[MateCsgSpan; 4]>,
 ) -> (bool, bool) {
     out.clear();
+    let has_gapped = aln
+        .segs
+        .iter()
+        .any(|s| s.ref_len > 0 && s.read_len > 0 && (s.indels > 0 || s.ref_len != s.read_len));
+    let oriented_opt: Option<&[u8]> = if has_gapped {
+        if aln.read_is_sense {
+            if is_clean_upper_acgt(raw_seq) {
+                Some(raw_seq)
+            } else {
+                scratch_buf.clear();
+                append_normalized(raw_seq, scratch_buf);
+                Some(scratch_buf.as_slice())
+            }
+        } else {
+            scratch_buf.clear();
+            append_revcomp_normalized(raw_seq, scratch_buf);
+            Some(scratch_buf.as_slice())
+        }
+    } else {
+        None
+    };
+
     let mut rpos = aln.soft_left;
     let mut has_mm = false;
     let mut all_exact = true;
@@ -2936,6 +3252,45 @@ fn collect_ungapped_spans(
                 node_offset: seg.node_offset,
                 mismatches: seg.mismatches,
             });
+        } else if seg.ref_len > 0 && seg.read_len > 0 {
+            all_exact = false;
+            if let Some(oriented) = oriented_opt {
+                let nd = &nodes[seg.node_id as usize];
+                let csg0 = (nd.gene_seq_offset + seg.node_offset) as usize;
+                let r0 = rpos as usize;
+                let csg1 = csg0 + (seg.ref_len as usize);
+                let r1 = r0 + (seg.read_len as usize);
+                if csg1 <= gene_seq.len() && r1 <= oriented.len() {
+                    let blocks = expand_gapped_seg_m_blocks(
+                        &oriented[r0..r1],
+                        &gene_seq[csg0..csg1],
+                        GAPPED_SEG_GAP_MARGIN,
+                        gapped_scratch,
+                    );
+                    for (q_off, ref_off, blen) in blocks {
+                        let mut mm = 0u32;
+                        for k in 0..blen {
+                            let qb = oriented[r0 + q_off + k];
+                            let rb = gene_seq[csg0 + ref_off + k];
+                            if qb != rb && qb != b'N' && rb != b'N' {
+                                mm += 1;
+                            }
+                        }
+                        if mm > 0 {
+                            has_mm = true;
+                        }
+                        let cs = (csg0 + ref_off) as u32;
+                        out.push(MateCsgSpan {
+                            csg_start: cs,
+                            csg_end: cs + (blen as u32),
+                            read_start: rpos + (q_off as u32),
+                            node_id: seg.node_id,
+                            node_offset: seg.node_offset + (ref_off as u32),
+                            mismatches: mm,
+                        });
+                    }
+                }
+            }
         }
         rpos += seg.read_len;
     }
@@ -3264,6 +3619,7 @@ fn record_paired_pileup(
     acc: &mut ChunkAccum,
     buf_5p: &mut Vec<u8>,
     buf_3p: &mut Vec<u8>,
+    gapped_scratch: &mut GappedCigarScratch,
 ) {
     let gene_id = pa.gene_id;
     let g = &idx.genes()[gene_id as usize];
@@ -3274,12 +3630,34 @@ fn record_paired_pileup(
     let tracked_sites = tracked.gene_sites(gene_id);
     let diff = depths.get_or_alloc_gene(gene_id);
 
-    // Collect ungapped spans BEFORE orienting read sequences so clean exact / 0-mismatch mates
-    // skip `is_clean_upper_acgt` and `append_revcomp_normalized` completely.
+    let (raw_5p, qual_5p, raw_3p, qual_3p) = if pa.r1_is_5p {
+        (r1_raw, r1_qual, r2_raw, r2_qual)
+    } else {
+        (r2_raw, r2_qual, r1_raw, r1_qual)
+    };
+
+    // Collect aligned spans BEFORE orienting read sequences so clean exact / 0-mismatch ungapped
+    // mates skip `is_clean_upper_acgt` and `append_revcomp_normalized` completely.
     let mut spans_5p: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
     let mut spans_3p: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
-    let (has_mm_5p, exact_5p) = collect_ungapped_spans(nodes, &pa.mate_5p, &mut spans_5p);
-    let (has_mm_3p, exact_3p) = collect_ungapped_spans(nodes, &pa.mate_3p, &mut spans_3p);
+    let (has_mm_5p, exact_5p) = collect_ungapped_spans(
+        nodes,
+        gene_seq,
+        &pa.mate_5p,
+        raw_5p,
+        buf_5p,
+        gapped_scratch,
+        &mut spans_5p,
+    );
+    let (has_mm_3p, exact_3p) = collect_ungapped_spans(
+        nodes,
+        gene_seq,
+        &pa.mate_3p,
+        raw_3p,
+        buf_3p,
+        gapped_scratch,
+        &mut spans_3p,
+    );
     if spans_5p.is_empty() && spans_3p.is_empty() {
         return;
     }
@@ -3295,11 +3673,6 @@ fn record_paired_pileup(
     let need_seq_3p = has_mm_3p || (mates_overlap && !both_exact);
 
     // Orient mate_5p and mate_3p sequences to the gene's 5'->3' CSG strand only when needed.
-    let (raw_5p, qual_5p, raw_3p, qual_3p) = if pa.r1_is_5p {
-        (r1_raw, r1_qual, r2_raw, r2_qual)
-    } else {
-        (r2_raw, r2_qual, r1_raw, r1_qual)
-    };
 
     let seq_5p: &[u8] = if !need_seq_5p {
         &[]
@@ -3965,6 +4338,7 @@ fn record_single_pileup(
     min_bq: u8,
     acc: &mut ChunkAccum,
     buf: &mut Vec<u8>,
+    gapped_scratch: &mut GappedCigarScratch,
 ) {
     let gene_id = aln.gene_id;
     let g = &idx.genes()[gene_id as usize];
@@ -3976,7 +4350,8 @@ fn record_single_pileup(
     let diff = depths.get_or_alloc_gene(gene_id);
 
     let mut spans: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
-    let (has_mm, _all_exact) = collect_ungapped_spans(nodes, aln, &mut spans);
+    let (has_mm, _all_exact) =
+        collect_ungapped_spans(nodes, gene_seq, aln, raw_seq, buf, gapped_scratch, &mut spans);
     if spans.is_empty() {
         return;
     }
@@ -4217,23 +4592,26 @@ fn nodes_contiguous_cis(
 /// Record per-junction fragment reach histograms AND cis-phased ALT allele × splice-junction
 /// observations directly from an aligned PE pair (runs only when at least one mate is spliced!).
 /// Look up a read's oriented base and Phred quality at CSG offset `target_csg` inside `aln`'s
-/// ungapped aligned segments, returning `(raw_pos, csg_base, phred_q)`.
+/// aligned segments (including gap-margin-trimmed `CigarOp::M` blocks of gapped segments),
+/// returning `(raw_pos, csg_base, phred_q)`.
 #[inline]
 fn lookup_mate_base_at_csg(
     nodes: &[langur_core::index::NodeRecord],
+    gene_seq: &[u8],
     aln: &ReadAlignment,
     raw_seq: &[u8],
     raw_qual: &[u8],
     target_csg: u32,
+    gapped_scratch: &mut GappedCigarScratch,
 ) -> Option<(usize, u8, u8)> {
     let mut rpos = aln.soft_left as usize;
     let raw_len = raw_seq.len();
     for seg in &aln.segs {
-        if seg.indels == 0 && seg.ref_len == seg.read_len {
-            let nd = &nodes[seg.node_id as usize];
-            let s0 = nd.gene_seq_offset + seg.node_offset;
-            let s1 = s0 + seg.ref_len;
-            if target_csg >= s0 && target_csg < s1 {
+        let nd = &nodes[seg.node_id as usize];
+        let s0 = nd.gene_seq_offset + seg.node_offset;
+        let s1 = s0 + seg.ref_len;
+        if target_csg >= s0 && target_csg < s1 {
+            if seg.indels == 0 && seg.ref_len == seg.read_len {
                 let op = rpos + (target_csg - s0) as usize;
                 let raw_pos = if aln.read_is_sense {
                     op
@@ -4251,6 +4629,56 @@ fn lookup_mate_base_at_csg(
                 };
                 let q = raw_qual[raw_pos].saturating_sub(33);
                 return Some((raw_pos, csg_b, q));
+            } else if seg.ref_len > 0 && seg.read_len > 0 {
+                let csg0 = s0 as usize;
+                let csg1 = s1 as usize;
+                if csg1 <= gene_seq.len() && rpos + (seg.read_len as usize) <= raw_len {
+                    let mut seg_qry: SmallVec<[u8; 256]> =
+                        SmallVec::with_capacity(seg.read_len as usize);
+                    for k in 0..(seg.read_len as usize) {
+                        let op = rpos + k;
+                        let rp = if aln.read_is_sense {
+                            op
+                        } else {
+                            raw_len - 1 - op
+                        };
+                        let b = raw_seq[rp].to_ascii_uppercase();
+                        seg_qry.push(if aln.read_is_sense {
+                            b
+                        } else {
+                            complement_base(b)
+                        });
+                    }
+                    let blocks = expand_gapped_seg_m_blocks(
+                        &seg_qry,
+                        &gene_seq[csg0..csg1],
+                        GAPPED_SEG_GAP_MARGIN,
+                        gapped_scratch,
+                    );
+                    let rel_r = (target_csg - s0) as usize;
+                    for (q_off, ref_off, blen) in blocks {
+                        if rel_r >= ref_off && rel_r < ref_off + blen {
+                            let op = rpos + q_off + (rel_r - ref_off);
+                            let raw_pos = if aln.read_is_sense {
+                                op
+                            } else {
+                                raw_len.checked_sub(1 + op)?
+                            };
+                            if raw_pos >= raw_len || raw_pos >= raw_qual.len() {
+                                return None;
+                            }
+                            let raw_b = raw_seq[raw_pos].to_ascii_uppercase();
+                            let csg_b = if aln.read_is_sense {
+                                raw_b
+                            } else {
+                                complement_base(raw_b)
+                            };
+                            let q = raw_qual[raw_pos].saturating_sub(33);
+                            return Some((raw_pos, csg_b, q));
+                        }
+                    }
+                }
+                return None;
             }
         }
         rpos += seg.read_len as usize;
@@ -4281,6 +4709,7 @@ fn verify_and_record_paired_wasp(
     min_overlap_diff_q: u8,
     align_scratch: &mut AlignScratch,
     wasp_scratch: &mut WaspFlipScratch,
+    gapped_scratch: &mut GappedCigarScratch,
 ) -> SmallVec<[u64; 4]> {
     let mut failed: SmallVec<[u64; 4]> = SmallVec::new();
     let gene_wasp = tracked.gene_wasp_sites(pa.gene_id);
@@ -4288,6 +4717,7 @@ fn verify_and_record_paired_wasp(
         return failed;
     }
     let nodes = idx.gene_nodes(pa.gene_id);
+    let gene_seq = idx.gene_seq(pa.gene_id);
     let csg_min = {
         let s5 = &pa.mate_5p.segs[0];
         let s3 = &pa.mate_3p.segs[0];
@@ -4324,8 +4754,24 @@ fn verify_and_record_paired_wasp(
         if site.csg_off >= csg_max {
             break;
         }
-        let m1 = lookup_mate_base_at_csg(nodes, aln_r1, r1_raw, r1_qual, site.csg_off);
-        let m2 = lookup_mate_base_at_csg(nodes, aln_r2, r2_raw, r2_qual, site.csg_off);
+        let m1 = lookup_mate_base_at_csg(
+            nodes,
+            gene_seq,
+            aln_r1,
+            r1_raw,
+            r1_qual,
+            site.csg_off,
+            gapped_scratch,
+        );
+        let m2 = lookup_mate_base_at_csg(
+            nodes,
+            gene_seq,
+            aln_r2,
+            r2_raw,
+            r2_qual,
+            site.csg_off,
+            gapped_scratch,
+        );
         let obs_b = match (m1, m2) {
             (Some((_, b1, q1)), None) => {
                 if q1 < min_bq {
@@ -4450,6 +4896,7 @@ fn verify_and_record_single_wasp(
     min_bq: u8,
     align_scratch: &mut AlignScratch,
     wasp_scratch: &mut WaspFlipScratch,
+    gapped_scratch: &mut GappedCigarScratch,
 ) -> SmallVec<[u64; 4]> {
     let mut failed: SmallVec<[u64; 4]> = SmallVec::new();
     let gene_wasp = tracked.gene_wasp_sites(aln.gene_id);
@@ -4457,6 +4904,7 @@ fn verify_and_record_single_wasp(
         return failed;
     }
     let nodes = idx.gene_nodes(aln.gene_id);
+    let gene_seq = idx.gene_seq(aln.gene_id);
     let first = &aln.segs[0];
     let last = aln.segs.last().unwrap();
     let csg_min = nodes[first.node_id as usize].gene_seq_offset + first.node_offset;
@@ -4474,7 +4922,15 @@ fn verify_and_record_single_wasp(
         if site.csg_off >= csg_max {
             break;
         }
-        let Some((rp, obs_b, q)) = lookup_mate_base_at_csg(nodes, aln, raw_seq, raw_qual, site.csg_off) else {
+        let Some((rp, obs_b, q)) = lookup_mate_base_at_csg(
+            nodes,
+            gene_seq,
+            aln,
+            raw_seq,
+            raw_qual,
+            site.csg_off,
+            gapped_scratch,
+        ) else {
             continue;
         };
         if q < min_bq {
@@ -4558,6 +5014,7 @@ fn record_cis_junctions_for_pair(
     acc: &mut ChunkAccum,
     buf_5p: &mut Vec<u8>,
     buf_3p: &mut Vec<u8>,
+    gapped_scratch: &mut GappedCigarScratch,
 ) {
     if pa.mate_5p.segs.len() < 2 && pa.mate_3p.segs.len() < 2 {
         return;
@@ -4621,6 +5078,7 @@ fn record_cis_junctions_for_pair(
     // Track exact WASP-verified matched REF observations on spliced fragments overlapping common-BAF SNPs
     let gene_wasp = tracked.gene_wasp_sites(gene_id);
     if !gene_wasp.is_empty() {
+        let gene_seq = idx.gene_seq(gene_id);
         let lo = gene_wasp.partition_point(|s| s.csg_off < frag_csg_min);
         if lo < gene_wasp.len() && gene_wasp[lo].csg_off < frag_csg_max {
             let (aln_r1, aln_r2) = if pa.r1_is_5p {
@@ -4636,8 +5094,24 @@ fn record_cis_junctions_for_pair(
                 if wasp_failed.contains(&gkey) {
                     continue;
                 }
-                let m1 = lookup_mate_base_at_csg(nodes, aln_r1, r1_raw, r1_qual, site.csg_off);
-                let m2 = lookup_mate_base_at_csg(nodes, aln_r2, r2_raw, r2_qual, site.csg_off);
+                let m1 = lookup_mate_base_at_csg(
+                    nodes,
+                    gene_seq,
+                    aln_r1,
+                    r1_raw,
+                    r1_qual,
+                    site.csg_off,
+                    gapped_scratch,
+                );
+                let m2 = lookup_mate_base_at_csg(
+                    nodes,
+                    gene_seq,
+                    aln_r2,
+                    r2_raw,
+                    r2_qual,
+                    site.csg_off,
+                    gapped_scratch,
+                );
                 let obs_b = match (m1, m2) {
                     (Some((_, b1, q1)), None) if q1 >= min_bq => b1,
                     (None, Some((_, b2, q2))) if q2 >= min_bq => b2,
@@ -4700,7 +5174,11 @@ fn record_cis_junctions_for_pair(
         (&pa.mate_5p, raw_5p, qual_5p, buf_5p),
         (&pa.mate_3p, raw_3p, qual_3p, buf_3p),
     ] {
-        if aln.total_mismatches() == 0 {
+        let has_gapped = aln
+            .segs
+            .iter()
+            .any(|s| s.ref_len > 0 && s.read_len > 0 && (s.indels > 0 || s.ref_len != s.read_len));
+        if aln.total_mismatches() == 0 && !has_gapped {
             continue;
         }
         let seq: &[u8] = if aln.read_is_sense {
@@ -4724,9 +5202,9 @@ fn record_cis_junctions_for_pair(
         };
         let mut rpos = aln.soft_left as usize;
         for seg in &aln.segs {
+            let nd = &nodes[seg.node_id as usize];
+            let csg0 = (nd.gene_seq_offset + seg.node_offset) as usize;
             if seg.indels == 0 && seg.ref_len == seg.read_len && seg.mismatches > 0 {
-                let nd = &nodes[seg.node_id as usize];
-                let csg0 = (nd.gene_seq_offset + seg.node_offset) as usize;
                 for i in 0..(seg.ref_len as usize) {
                     let rb = gene_seq[csg0 + i];
                     let (qb, q) = or.base_and_q(rpos + i);
@@ -4767,6 +5245,61 @@ fn record_cis_junctions_for_pair(
                         }
                     }
                 }
+            } else if (seg.indels > 0 || seg.ref_len != seg.read_len)
+                && seg.ref_len > 0
+                && seg.read_len > 0
+                && csg0 + (seg.ref_len as usize) <= gene_seq.len()
+                && rpos + (seg.read_len as usize) <= seq.len()
+            {
+                let blocks = expand_gapped_seg_m_blocks(
+                    &seq[rpos..rpos + (seg.read_len as usize)],
+                    &gene_seq[csg0..csg0 + (seg.ref_len as usize)],
+                    GAPPED_SEG_GAP_MARGIN,
+                    gapped_scratch,
+                );
+                for (q_off, ref_off, blen) in blocks {
+                    for k in 0..blen {
+                        let rb = gene_seq[csg0 + ref_off + k];
+                        let (qb, q) = or.base_and_q(rpos + q_off + k);
+                        if qb == rb || q < min_bq || qb == b'N' || rb == b'N' {
+                            continue;
+                        }
+                        let ref_canon = if is_pos { rb } else { complement_base(rb) };
+                        let obs_canon = if is_pos { qb } else { complement_base(qb) };
+                        let Some(alt_2b) = encode_base_2bit(obs_canon) else {
+                            continue;
+                        };
+                        let gpos =
+                            csg_to_genomic(nd, seg.node_offset + ((ref_off + k) as u32), is_pos);
+                        let gkey = pack_genomic_key(chrom_id, gpos);
+                        if wasp_failed.contains(&gkey) {
+                            continue;
+                        }
+                        let csg_pos = (csg0 + ref_off + k) as u32;
+                        if !seen_vars.iter().any(|&(k, a, _)| k == gkey && a == alt_2b) {
+                            seen_vars.push((gkey, alt_2b, csg_pos));
+                            for &jk in &jncs {
+                                let src_nd = &nodes[jk.src_node as usize];
+                                let dst_nd = &nodes[jk.dst_node as usize];
+                                let src_end = src_nd.gene_seq_offset + src_nd.len;
+                                let dst_start = dst_nd.gene_seq_offset;
+                                let signed_dist: i16 = if csg_pos < src_end {
+                                    -((src_end - csg_pos).min(300) as i16)
+                                } else if csg_pos >= dst_start {
+                                    (csg_pos - dst_start).min(300) as i16
+                                } else {
+                                    continue;
+                                };
+                                acc.cis_alt_jnc.record(
+                                    CisAltKey::new(gkey, alt_2b, jk),
+                                    signed_dist,
+                                    ref_canon,
+                                    frag_hash,
+                                );
+                            }
+                        }
+                    }
+                }
             }
             rpos += seg.read_len as usize;
         }
@@ -4784,6 +5317,7 @@ fn record_cis_junctions_for_single(
     min_bq: u8,
     acc: &mut ChunkAccum,
     buf: &mut Vec<u8>,
+    gapped_scratch: &mut GappedCigarScratch,
 ) {
     if aln.segs.len() < 2 {
         return;
@@ -4828,8 +5362,10 @@ fn record_cis_junctions_for_single(
 
     let frag_hash = frag_csg_min.wrapping_mul(0x9E37_79B1) ^ frag_csg_max.rotate_left(16);
 
+    let gene_seq = idx.gene_seq(gene_id);
     let gene_wasp = tracked.gene_wasp_sites(gene_id);
     if !gene_wasp.is_empty() {
+        let gene_seq = idx.gene_seq(gene_id);
         let lo = gene_wasp.partition_point(|s| s.csg_off < frag_csg_min);
         if lo < gene_wasp.len() && gene_wasp[lo].csg_off < frag_csg_max {
             for site in &gene_wasp[lo..] {
@@ -4840,9 +5376,15 @@ fn record_cis_junctions_for_single(
                 if wasp_failed.contains(&gkey) {
                     continue;
                 }
-                if let Some((_, obs_b, q)) =
-                    lookup_mate_base_at_csg(nodes, aln, raw_s, raw_q, site.csg_off)
-                {
+                if let Some((_, obs_b, q)) = lookup_mate_base_at_csg(
+                    nodes,
+                    gene_seq,
+                    aln,
+                    raw_s,
+                    raw_q,
+                    site.csg_off,
+                    gapped_scratch,
+                ) {
                     if q >= min_bq && obs_b == site.ref_csg_base {
                         for &jk in &jncs {
                             let src_nd = &nodes[jk.src_node as usize];
@@ -4869,11 +5411,14 @@ fn record_cis_junctions_for_single(
         }
     }
 
-    if aln.total_mismatches() == 0 {
+    let has_gapped = aln
+        .segs
+        .iter()
+        .any(|s| s.ref_len > 0 && s.read_len > 0 && (s.indels > 0 || s.ref_len != s.read_len));
+    if aln.total_mismatches() == 0 && !has_gapped {
         return;
     }
 
-    let gene_seq = idx.gene_seq(gene_id);
     let seq: &[u8] = if aln.read_is_sense {
         if is_clean_upper_acgt(raw_s) {
             raw_s
@@ -4895,9 +5440,9 @@ fn record_cis_junctions_for_single(
     };
     let mut rpos = aln.soft_left as usize;
     for seg in &aln.segs {
+        let nd = &nodes[seg.node_id as usize];
+        let csg0 = (nd.gene_seq_offset + seg.node_offset) as usize;
         if seg.indels == 0 && seg.ref_len == seg.read_len && seg.mismatches > 0 {
-            let nd = &nodes[seg.node_id as usize];
-            let csg0 = (nd.gene_seq_offset + seg.node_offset) as usize;
             for i in 0..(seg.ref_len as usize) {
                 let rb = gene_seq[csg0 + i];
                 let (qb, q) = or.base_and_q(rpos + i);
@@ -4933,6 +5478,58 @@ fn record_cis_junctions_for_single(
                         ref_canon,
                         frag_hash,
                     );
+                }
+            }
+        } else if (seg.indels > 0 || seg.ref_len != seg.read_len)
+            && seg.ref_len > 0
+            && seg.read_len > 0
+            && csg0 + (seg.ref_len as usize) <= gene_seq.len()
+            && rpos + (seg.read_len as usize) <= seq.len()
+        {
+            let blocks = expand_gapped_seg_m_blocks(
+                &seq[rpos..rpos + (seg.read_len as usize)],
+                &gene_seq[csg0..csg0 + (seg.ref_len as usize)],
+                GAPPED_SEG_GAP_MARGIN,
+                gapped_scratch,
+            );
+            for (q_off, ref_off, blen) in blocks {
+                for k in 0..blen {
+                    let rb = gene_seq[csg0 + ref_off + k];
+                    let (qb, q) = or.base_and_q(rpos + q_off + k);
+                    if qb == rb || q < min_bq || qb == b'N' || rb == b'N' {
+                        continue;
+                    }
+                    let ref_canon = if is_pos { rb } else { complement_base(rb) };
+                    let obs_canon = if is_pos { qb } else { complement_base(qb) };
+                    let Some(alt_2b) = encode_base_2bit(obs_canon) else {
+                        continue;
+                    };
+                    let gpos =
+                        csg_to_genomic(nd, seg.node_offset + ((ref_off + k) as u32), is_pos);
+                    let gkey = pack_genomic_key(chrom_id, gpos);
+                    if wasp_failed.contains(&gkey) {
+                        continue;
+                    }
+                    let csg_pos = (csg0 + ref_off + k) as u32;
+                    for &jk in &jncs {
+                        let src_nd = &nodes[jk.src_node as usize];
+                        let dst_nd = &nodes[jk.dst_node as usize];
+                        let src_end = src_nd.gene_seq_offset + src_nd.len;
+                        let dst_start = dst_nd.gene_seq_offset;
+                        let signed_dist: i16 = if csg_pos < src_end {
+                            -((src_end - csg_pos).min(300) as i16)
+                        } else if csg_pos >= dst_start {
+                            (csg_pos - dst_start).min(300) as i16
+                        } else {
+                            continue;
+                        };
+                        acc.cis_alt_jnc.record(
+                            CisAltKey::new(gkey, alt_2b, jk),
+                            signed_dist,
+                            ref_canon,
+                            frag_hash,
+                        );
+                    }
                 }
             }
         }
@@ -5720,6 +6317,7 @@ pub(crate) struct WorkerState {
     scratch: AlignScratch,
     indel_scratch: IndelScratch,
     wasp_scratch: WaspFlipScratch,
+    gapped_scratch: GappedCigarScratch,
     buf_a: Vec<u8>,
     buf_b: Vec<u8>,
     xspec_k25_buf: Vec<(u64, u64, u32)>,
@@ -5738,6 +6336,7 @@ impl WorkerState {
             scratch: AlignScratch::new(align_cfg),
             indel_scratch: IndelScratch::default(),
             wasp_scratch: WaspFlipScratch::default(),
+            gapped_scratch: GappedCigarScratch::default(),
             buf_a: Vec::with_capacity(256),
             buf_b: Vec::with_capacity(256),
             xspec_k25_buf: Vec::with_capacity(64),
@@ -6034,6 +6633,7 @@ pub(crate) fn process_paired_chunk_with_joint(
                     &mut ws.acc,
                     &mut ws.buf_a,
                     &mut ws.buf_b,
+                    &mut ws.gapped_scratch,
                 );
                 let wasp_failed = verify_and_record_paired_wasp(
                     idx,
@@ -6053,6 +6653,7 @@ pub(crate) fn process_paired_chunk_with_joint(
                     cfg.min_overlap_diff_q,
                     &mut ws.scratch,
                     &mut ws.wasp_scratch,
+                    &mut ws.gapped_scratch,
                 );
                 record_cis_junctions_for_pair(
                     idx,
@@ -6068,6 +6669,7 @@ pub(crate) fn process_paired_chunk_with_joint(
                     &mut ws.acc,
                     &mut ws.buf_a,
                     &mut ws.buf_b,
+                    &mut ws.gapped_scratch,
                 );
                 record_mapped_pair_indels(
                     idx,
@@ -6407,6 +7009,7 @@ pub(crate) fn process_single_chunk_with_joint(
                     cfg.min_bq,
                     &mut ws.acc,
                     &mut ws.buf_a,
+                    &mut ws.gapped_scratch,
                 );
                 let wasp_failed = verify_and_record_single_wasp(
                     idx,
@@ -6423,6 +7026,7 @@ pub(crate) fn process_single_chunk_with_joint(
                     cfg.min_bq,
                     &mut ws.scratch,
                     &mut ws.wasp_scratch,
+                    &mut ws.gapped_scratch,
                 );
                 record_cis_junctions_for_single(
                     idx,
@@ -6434,6 +7038,7 @@ pub(crate) fn process_single_chunk_with_joint(
                     cfg.min_bq,
                     &mut ws.acc,
                     &mut ws.buf_a,
+                    &mut ws.gapped_scratch,
                 );
                 record_mapped_single_indels(
                     idx,

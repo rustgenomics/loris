@@ -131,9 +131,11 @@ impl CompareVariantClass {
 pub struct PairedVariantCall {
     pub call: VariantCall,
     pub ctrl_dp: u32,
+    pub ctrl_ref: u32,
     pub ctrl_alt: u32,
     pub ctrl_vaf: f64,
     pub case_dp: u32,
+    pub case_ref: u32,
     pub case_alt: u32,
     pub case_vaf: f64,
     pub delta_vaf: f64,
@@ -197,6 +199,7 @@ pub struct CompareQcReport {
     pub shared_kinship_snps: usize,
     pub concordant_snps: usize,
     pub concordance: f64,
+    pub hom_both_count: usize,
     pub opp_hom_count: usize,
     pub opp_hom_rate: f64,
     pub identity_status: &'static str,
@@ -282,28 +285,33 @@ fn lookup_gene_name_at(idx: &MmapIndex, chrom_id: u32, pos: u32) -> String {
     ".".to_owned()
 }
 
+type CallCountMap = FxHashMap<(u32, u32, String, String), (u32, u32, u32)>;
+
 fn lookup_profile_allele_counts<A: AlleleObsStore>(
     idx: &MmapIndex,
     prof: &ProfileResult<A>,
     call: &VariantCall,
-    prof_calls_by_key: &FxHashMap<(u32, u32, String, String), (u32, u32)>,
-) -> (u32, u32) {
+    prof_calls_by_key: &CallCountMap,
+) -> (u32, u32, u32) {
     let dp = prof.depths.genomic_depth(idx, call.chrom_id, call.pos);
     if !call.is_indel {
         let key = pack_genomic_key(call.chrom_id, call.pos);
+        let obs = prof.allele_obs.get_ref_and_counts(key);
+        let tot_alt = obs
+            .map(|(_, c)| c[0].saturating_add(c[1]).saturating_add(c[2]).saturating_add(c[3]))
+            .unwrap_or(0);
         let alt = if let Some(b) = call.alt_seq.as_bytes().first().copied() {
             if let Some(code) = encode_base_2bit(b) {
-                prof.allele_obs
-                    .get_ref_and_counts(key)
-                    .map(|(_, c)| c[code as usize])
-                    .unwrap_or(0)
+                obs.map(|(_, c)| c[code as usize]).unwrap_or(0)
             } else {
                 0
             }
         } else {
             0
         };
-        (dp.max(alt), alt)
+        let eff_dp = dp.max(tot_alt);
+        let ref_cnt = eff_dp.saturating_sub(tot_alt);
+        (eff_dp, ref_cnt, alt)
     } else {
         let ikey = IndelKey {
             chrom_id: call.chrom_id,
@@ -312,17 +320,24 @@ fn lookup_profile_allele_counts<A: AlleleObsStore>(
             alt_seq: call.alt_seq.as_str().into(),
         };
         if let Some(obs) = prof.indel_obs.get(&ikey) {
-            return (dp.max(obs.alt_cnt), obs.alt_cnt);
+            let eff_dp = dp.max(obs.alt_cnt);
+            return (eff_dp, eff_dp.saturating_sub(obs.alt_cnt), obs.alt_cnt);
         }
-        if let Some(&(cdp, calt)) = prof_calls_by_key.get(&(
+        if let Some(&(cdp, cref, calt)) = prof_calls_by_key.get(&(
             call.chrom_id,
             call.pos,
             call.ref_seq.clone(),
             call.alt_seq.clone(),
         )) {
-            return (dp.max(cdp).max(calt), calt);
+            let eff_dp = dp.max(cdp).max(calt);
+            let ref_cnt = if eff_dp == cdp {
+                cref.min(eff_dp.saturating_sub(calt))
+            } else {
+                eff_dp.saturating_sub(calt)
+            };
+            return (eff_dp, ref_cnt, calt);
         }
-        (dp, 0)
+        (dp, dp, 0)
     }
 }
 
@@ -411,6 +426,7 @@ pub fn compare_profiles<A: AlleleObsStore>(
         shared_kinship_snps: shared_snps,
         concordant_snps: conc_snps,
         concordance,
+        hom_both_count: hom_both,
         opp_hom_count: opp_hom,
         opp_hom_rate,
         identity_status,
@@ -435,26 +451,33 @@ pub fn compare_profiles<A: AlleleObsStore>(
     let case_calls = call_variants(idx, case_prof, ann, binding, orf, None, pon_set, &case_vcfg);
     let ctrl_calls = call_variants(idx, ctrl_prof, ann, binding, orf, None, pon_set, &ctrl_vcfg);
 
-    let mut ctrl_call_map: FxHashMap<(u32, u32, String, String), (u32, u32)> = FxHashMap::default();
+    let mut ctrl_call_map: CallCountMap = FxHashMap::default();
+    let mut ctrl_pass_keys: FxHashSet<(u32, u32, String, String)> = FxHashSet::default();
     for c in &ctrl_calls {
-        ctrl_call_map.insert(
-            (c.chrom_id, c.pos, c.ref_seq.clone(), c.alt_seq.clone()),
-            (c.dp, c.alt_count),
-        );
+        let k = (c.chrom_id, c.pos, c.ref_seq.clone(), c.alt_seq.clone());
+        ctrl_call_map.insert(k.clone(), (c.dp, c.ref_count, c.alt_count));
+        if c.is_pass() {
+            ctrl_pass_keys.insert(k);
+        }
     }
     let mut case_seen_keys: FxHashSet<(u32, u32, String, String)> = FxHashSet::default();
-    let mut case_call_map: FxHashMap<(u32, u32, String, String), (u32, u32)> = FxHashMap::default();
+    let mut case_call_map: CallCountMap = FxHashMap::default();
     for c in &case_calls {
         let k = (c.chrom_id, c.pos, c.ref_seq.clone(), c.alt_seq.clone());
-        case_seen_keys.insert(k.clone());
-        case_call_map.insert(k, (c.dp, c.alt_count));
+        case_call_map.insert(k, (c.dp, c.ref_count, c.alt_count));
     }
 
     let mut paired_vars: Vec<PairedVariantCall> = Vec::with_capacity(case_calls.len() + 64);
 
     for call in case_calls {
-        let (ctrl_dp, ctrl_alt) = lookup_profile_allele_counts(idx, ctrl_prof, &call, &ctrl_call_map);
-        let ctrl_ref = ctrl_dp.saturating_sub(ctrl_alt);
+        let k = (
+            call.chrom_id,
+            call.pos,
+            call.ref_seq.clone(),
+            call.alt_seq.clone(),
+        );
+        let (ctrl_dp, ctrl_ref, ctrl_alt) =
+            lookup_profile_allele_counts(idx, ctrl_prof, &call, &ctrl_call_map);
         let ctrl_vaf = if ctrl_dp > 0 {
             (ctrl_alt as f64) / (ctrl_dp as f64)
         } else {
@@ -462,14 +485,36 @@ pub fn compare_profiles<A: AlleleObsStore>(
         };
         let case_dp = call.dp.max(call.alt_count);
         let case_alt = call.alt_count;
-        let case_ref = case_dp.saturating_sub(case_alt);
+        let case_ref = call.ref_count.min(case_dp.saturating_sub(case_alt));
         let case_vaf = call.vaf;
         let delta_vaf = case_vaf - ctrl_vaf;
-        let fisher_p = if ctrl_dp > 0 && case_dp > 0 {
+        let case_bi_dp = case_ref.saturating_add(case_alt);
+        let ctrl_bi_dp = ctrl_ref.saturating_add(ctrl_alt);
+        let bi_delta_vaf = if case_bi_dp > 0 && ctrl_bi_dp > 0 {
+            (case_alt as f64) / (case_bi_dp as f64) - (ctrl_alt as f64) / (ctrl_bi_dp as f64)
+        } else {
+            delta_vaf
+        };
+        let fisher_p = if ctrl_bi_dp > 0 && case_bi_dp > 0 {
             fisher_exact_2x2(case_alt, case_ref, ctrl_alt, ctrl_ref)
         } else {
             1.0
         };
+
+        if !call.is_pass() {
+            let is_ctrl_pass_lost = ctrl_pass_keys.contains(&k)
+                && case_dp >= cfg.min_control_dp
+                && ((case_alt <= cfg.max_control_alt_for_acquired
+                    && case_vaf <= cfg.max_control_vaf_for_acquired
+                    && (fisher_p <= cfg.max_fisher_p
+                        || (case_alt == 0 && ctrl_alt >= 5 && case_dp >= 15)))
+                    || ((delta_vaf <= -cfg.min_delta_vaf || bi_delta_vaf <= -cfg.min_delta_vaf)
+                        && fisher_p <= 0.01));
+            if is_ctrl_pass_lost {
+                continue;
+            }
+        }
+        case_seen_keys.insert(k);
 
         let class = if !call.is_pass() {
             CompareVariantClass::Filtered
@@ -481,9 +526,13 @@ pub fn compare_profiles<A: AlleleObsStore>(
                 || (ctrl_alt == 0 && case_alt >= 5 && ctrl_dp >= 15))
         {
             CompareVariantClass::Acquired
-        } else if delta_vaf >= cfg.min_delta_vaf && fisher_p <= 0.01 {
+        } else if (delta_vaf >= cfg.min_delta_vaf || bi_delta_vaf >= cfg.min_delta_vaf)
+            && fisher_p <= 0.01
+        {
             CompareVariantClass::ClonalExpansion
-        } else if delta_vaf <= -cfg.min_delta_vaf && fisher_p <= 0.01 {
+        } else if (delta_vaf <= -cfg.min_delta_vaf || bi_delta_vaf <= -cfg.min_delta_vaf)
+            && fisher_p <= 0.01
+        {
             CompareVariantClass::LostOrDepleted
         } else {
             CompareVariantClass::Shared
@@ -492,9 +541,11 @@ pub fn compare_profiles<A: AlleleObsStore>(
         paired_vars.push(PairedVariantCall {
             call,
             ctrl_dp,
+            ctrl_ref,
             ctrl_alt,
             ctrl_vaf,
             case_dp,
+            case_ref,
             case_alt,
             case_vaf,
             delta_vaf,
@@ -506,7 +557,7 @@ pub fn compare_profiles<A: AlleleObsStore>(
 
     // Also capture Control PASS variants that were completely Lost or strongly Depleted in expressed Case!
     for ctrl_call in ctrl_calls {
-        if !ctrl_call.is_pass() || ctrl_call.vaf < 0.10 || ctrl_call.dp < cfg.min_control_dp {
+        if !ctrl_call.is_pass() {
             continue;
         }
         let k = (
@@ -518,31 +569,45 @@ pub fn compare_profiles<A: AlleleObsStore>(
         if case_seen_keys.contains(&k) {
             continue;
         }
-        let (case_dp, case_alt) =
+        let (case_dp, case_ref, case_alt) =
             lookup_profile_allele_counts(idx, case_prof, &ctrl_call, &case_call_map);
         if case_dp < cfg.min_control_dp {
             continue;
         }
-        let case_ref = case_dp.saturating_sub(case_alt);
         let case_vaf = (case_alt as f64) / (case_dp as f64);
         let ctrl_dp = ctrl_call.dp.max(ctrl_call.alt_count);
         let ctrl_alt = ctrl_call.alt_count;
-        let ctrl_ref = ctrl_dp.saturating_sub(ctrl_alt);
+        let ctrl_ref = ctrl_call.ref_count.min(ctrl_dp.saturating_sub(ctrl_alt));
         let ctrl_vaf = ctrl_call.vaf;
         let delta_vaf = case_vaf - ctrl_vaf;
-        let fisher_p = fisher_exact_2x2(case_alt, case_ref, ctrl_alt, ctrl_ref);
+        let case_bi_dp = case_ref.saturating_add(case_alt);
+        let ctrl_bi_dp = ctrl_ref.saturating_add(ctrl_alt);
+        let bi_delta_vaf = if case_bi_dp > 0 && ctrl_bi_dp > 0 {
+            (case_alt as f64) / (case_bi_dp as f64) - (ctrl_alt as f64) / (ctrl_bi_dp as f64)
+        } else {
+            delta_vaf
+        };
+        let fisher_p = if ctrl_bi_dp > 0 && case_bi_dp > 0 {
+            fisher_exact_2x2(case_alt, case_ref, ctrl_alt, ctrl_ref)
+        } else {
+            1.0
+        };
 
         let is_lost = (case_alt <= cfg.max_control_alt_for_acquired
             && case_vaf <= cfg.max_control_vaf_for_acquired
-            && fisher_p <= cfg.max_fisher_p)
-            || (delta_vaf <= -cfg.min_delta_vaf && fisher_p <= 0.01);
+            && (fisher_p <= cfg.max_fisher_p
+                || (case_alt == 0 && ctrl_alt >= 5 && case_dp >= 15)))
+            || ((delta_vaf <= -cfg.min_delta_vaf || bi_delta_vaf <= -cfg.min_delta_vaf)
+                && fisher_p <= 0.01);
         if is_lost {
             paired_vars.push(PairedVariantCall {
                 call: ctrl_call,
                 ctrl_dp,
+                ctrl_ref,
                 ctrl_alt,
                 ctrl_vaf,
                 case_dp,
+                case_ref,
                 case_alt,
                 case_vaf,
                 delta_vaf,
@@ -557,7 +622,10 @@ pub fn compare_profiles<A: AlleleObsStore>(
     let tested_idx: Vec<usize> = paired_vars
         .iter()
         .enumerate()
-        .filter(|(_, v)| v.class != CompareVariantClass::Filtered && v.ctrl_dp >= cfg.min_control_dp)
+        .filter(|(_, v)| {
+            v.class != CompareVariantClass::Filtered
+                && v.class != CompareVariantClass::ControlUnexpressed
+        })
         .map(|(i, _)| i)
         .collect();
     let pvals: Vec<f64> = tested_idx.iter().map(|&i| paired_vars[i].fisher_p).collect();
@@ -573,6 +641,8 @@ pub fn compare_profiles<A: AlleleObsStore>(
             .then_with(|| a.fisher_p.total_cmp(&b.fisher_p))
             .then_with(|| a.call.chrom_id.cmp(&b.call.chrom_id))
             .then_with(|| a.call.pos.cmp(&b.call.pos))
+            .then_with(|| a.call.ref_seq.cmp(&b.call.ref_seq))
+            .then_with(|| a.call.alt_seq.cmp(&b.call.alt_seq))
     });
 
     // 3. Control-Anchored CNV + Acquired Focal Amplicons
@@ -630,7 +700,13 @@ pub fn compare_profiles<A: AlleleObsStore>(
             }
         }
     }
-    deg.sort_unstable_by(|a, b| b.log2_fc.abs().total_cmp(&a.log2_fc.abs()));
+    deg.sort_unstable_by(|a, b| {
+        b.log2_fc
+            .abs()
+            .total_cmp(&a.log2_fc.abs())
+            .then_with(|| a.gene_id.cmp(&b.gene_id))
+            .then_with(|| a.chrom.cmp(&b.chrom))
+    });
 
     // Collect candidate heterozygous SNPs across Control & Case for Delta_ASE and Control-het LOH
     let mut snp_keys: FxHashSet<u64> = FxHashSet::default();
@@ -705,18 +781,33 @@ pub fn compare_profiles<A: AlleleObsStore>(
             }
         }
 
-        let ctrl_alt = ctrl_obs.map(|(_, c)| c[best_code]).unwrap_or(0).min(ctrl_dp);
-        let ctrl_ref = ctrl_dp.saturating_sub(ctrl_alt);
-        let case_alt = case_obs.map(|(_, c)| c[best_code]).unwrap_or(0).min(case_dp);
-        let case_ref = case_dp.saturating_sub(case_alt);
-        let ctrl_af = (ctrl_alt as f64) / (ctrl_dp as f64);
-        let case_af = (case_alt as f64) / (case_dp as f64);
+        let ctrl_tot_alt = ctrl_obs
+            .map(|(_, c)| c[0].saturating_add(c[1]).saturating_add(c[2]).saturating_add(c[3]))
+            .unwrap_or(0);
+        let ctrl_dp_eff = ctrl_dp.max(ctrl_tot_alt);
+        let ctrl_alt = ctrl_obs.map(|(_, c)| c[best_code]).unwrap_or(0).min(ctrl_dp_eff);
+        let ctrl_ref = ctrl_dp_eff.saturating_sub(ctrl_tot_alt);
+        let ctrl_biallelic_dp = ctrl_ref.saturating_add(ctrl_alt);
 
-        let is_ctrl_het = (0.30..=0.70).contains(&ctrl_af);
-        let is_case_het = (0.20..=0.80).contains(&case_af);
+        let case_tot_alt = case_obs
+            .map(|(_, c)| c[0].saturating_add(c[1]).saturating_add(c[2]).saturating_add(c[3]))
+            .unwrap_or(0);
+        let case_dp_eff = case_dp.max(case_tot_alt);
+        let case_alt = case_obs.map(|(_, c)| c[best_code]).unwrap_or(0).min(case_dp_eff);
+        let case_ref = case_dp_eff.saturating_sub(case_tot_alt);
+        let case_biallelic_dp = case_ref.saturating_add(case_alt);
+        if ctrl_biallelic_dp < cfg.min_paired_snp_dp || case_biallelic_dp < cfg.min_paired_snp_dp {
+            continue;
+        }
+        let ctrl_af = (ctrl_alt as f64) / (ctrl_biallelic_dp as f64);
+        let case_af = (case_alt as f64) / (case_biallelic_dp as f64);
+
+        let is_ctrl_het_loh = (0.30..=0.70).contains(&ctrl_af);
+        let is_ctrl_het_ase = (0.20..=0.80).contains(&ctrl_af);
+        let is_case_het_ase = (0.20..=0.80).contains(&case_af);
 
         // Record control-confirmed heterozygous SNPs for direct per-arm LOH / Delta_BAF tracking
-        if is_ctrl_het {
+        if is_ctrl_het_loh {
             let cname = idx.get_str(chroms[cid as usize].name);
             let canon = canonical_chrom(cname);
             if let Ok(auto_num) = canon.parse::<u32>() {
@@ -736,8 +827,8 @@ pub fn compare_profiles<A: AlleleObsStore>(
             }
         }
 
-        // Test Delta_ASE on any SNP heterozygous in Control OR Case (require >= 2 alleles total)
-        if is_ctrl_het || is_case_het {
+        // Test Delta_ASE symmetrically on any SNP heterozygous (`0.20..=0.80`) in Control OR Case
+        if is_ctrl_het_ase || is_case_het_ase {
             let p = fisher_exact_2x2(case_alt, case_ref, ctrl_alt, ctrl_ref);
             let delta = case_af - ctrl_af;
             diff_ase.push(PairedAseSnp {
@@ -770,6 +861,9 @@ pub fn compare_profiles<A: AlleleObsStore>(
         b.significant
             .cmp(&a.significant)
             .then_with(|| a.fisher_p.total_cmp(&b.fisher_p))
+            .then_with(|| a.chrom.cmp(&b.chrom))
+            .then_with(|| a.pos.cmp(&b.pos))
+            .then_with(|| a.alt_base.cmp(&b.alt_base))
     });
 
     // Summarize per-arm Control-Het-Anchored LOH & Delta_BAF across all autosomal arms 1p..22q
@@ -943,7 +1037,7 @@ pub fn write_compare_qc_tsv(path: &Path, res: &CompareResult) -> Result<()> {
         q.shared_kinship_snps,
         q.opp_hom_rate,
         q.opp_hom_count,
-        q.shared_kinship_snps,
+        q.hom_both_count,
         q.case_sex.inferred_sex,
         q.control_sex.inferred_sex,
         fp_label(&q.case_fp),
@@ -977,10 +1071,10 @@ pub fn write_compare_variants_tsv_gz(path: &Path, vars: &[PairedVariantCall]) ->
     )?;
     for v in vars {
         let c = &v.call;
-        let nmd_label = if c.orf.is_nmd_sensitive {
-            "NMD_Sensitive"
-        } else if c.orf.nmd_escape != crate::orf::NmdEscape::None {
+        let nmd_label = if c.orf.nmd_escape != crate::orf::NmdEscape::None {
             c.orf.nmd_escape.as_str()
+        } else if c.orf.is_nmd_sensitive {
+            "NMD_Sensitive"
         } else {
             "None"
         };
@@ -1076,8 +1170,8 @@ pub fn write_compare_variants_vcf_gz(
 
     for v in sorted {
         let c = &v.call;
-        let case_ref = v.case_dp.saturating_sub(v.case_alt);
-        let ctrl_ref = v.ctrl_dp.saturating_sub(v.ctrl_alt);
+        let case_ref = v.case_ref;
+        let ctrl_ref = v.ctrl_ref;
         let gene = if c.orf.gene_name.is_empty() {
             "."
         } else {

@@ -842,6 +842,9 @@ pub fn call_cis_splice_variants_with_jnc<A: AlleleObsStore, J: JncReachLookup>(
             .or_default()
             .push((jnc, obs));
     }
+    for v in by_var.values_mut() {
+        v.sort_unstable_by_key(|(j, _)| *j);
+    }
 
     // Also group exact WASP-verified matched REF-junction observations when tracked.
     let mut ref_by_var: CisVarMap = FxHashMap::default();
@@ -1088,6 +1091,11 @@ pub fn call_cis_splice_variants_with_jnc<A: AlleleObsStore, J: JncReachLookup>(
             .total_cmp(&b.pvalue)
             .then_with(|| a.chrom.cmp(&b.chrom))
             .then_with(|| a.pos.cmp(&b.pos))
+            .then_with(|| a.alt_base.cmp(&b.alt_base))
+            .then_with(|| a.gene_id.cmp(&b.gene_id))
+            .then_with(|| a.anchor_kind.cmp(b.anchor_kind))
+            .then_with(|| a.jnc1_coords.cmp(&b.jnc1_coords))
+            .then_with(|| a.jnc2_coords.cmp(&b.jnc2_coords))
     });
     calls
 }

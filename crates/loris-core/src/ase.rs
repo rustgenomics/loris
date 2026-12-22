@@ -121,22 +121,25 @@ pub struct AseResult {
     pub genes: Vec<AseGeneCall>,
 }
 
-/// Check whether a single-end read overlapping a biallelic SNP at oriented position `snp_qpos`
-/// needs full CSG-WASP allele-flip verification under the 3 exact selective conditions:
+/// Check whether a single-end read overlapping `n_flips` biallelic SNP(s) (with one at oriented
+/// position `snp_qpos`) needs full CSG-WASP allele-flip verification under the 3 exact selective
+/// conditions:
 /// 1. `snp_qpos` lies within `<= 16 bp` of a CSG node/splice boundary, OR
-/// 2. `aln.score` sits within `mm_drop` of `min_valid_score`, OR
-/// 3. Any minimizer covering `snp_qpos` in the flipped read hits a multi-CSG or decoy slot.
-pub fn wasp_needs_flip_check(
+/// 2. `aln.score` sits within `max(n_flips, 1) * mm_drop` of `min_valid_score`, OR
+/// 3. `aln` touches a decoy-flagged node.
+pub fn wasp_needs_flip_check_n(
     idx: &MmapIndex,
     aln: &ReadAlignment,
     snp_qpos: usize,
     read_len: usize,
+    n_flips: usize,
     cfg: &AlignConfig,
     decoy_mask: &DecoyNodeMask,
 ) -> bool {
     let mm_drop = (cfg.match_score - cfg.mismatch_penalty).max(1);
     let min_sc = min_valid_score(read_len, cfg);
-    if aln.score <= min_sc + mm_drop {
+    let max_drop = (n_flips as i32).max(1).saturating_mul(mm_drop);
+    if aln.score <= min_sc + max_drop {
         return true;
     }
     if decoy_mask.alignment_touches_decoy(idx, aln) {
@@ -157,6 +160,20 @@ pub fn wasp_needs_flip_check(
         rpos = seg_end;
     }
     false
+}
+
+/// Check whether a single-end read overlapping a single biallelic SNP at oriented position
+/// `snp_qpos` needs full CSG-WASP allele-flip verification (delegates to [`wasp_needs_flip_check_n`]
+/// with `n_flips = 1`).
+pub fn wasp_needs_flip_check(
+    idx: &MmapIndex,
+    aln: &ReadAlignment,
+    snp_qpos: usize,
+    read_len: usize,
+    cfg: &AlignConfig,
+    decoy_mask: &DecoyNodeMask,
+) -> bool {
+    wasp_needs_flip_check_n(idx, aln, snp_qpos, read_len, 1, cfg, decoy_mask)
 }
 
 /// Smart CSG-native WASP allele-flip verification for a single-end read at `(raw_pos, alt_raw_base)`.
@@ -190,25 +207,12 @@ pub fn wasp_verify_single_flip(
 
     let mut risky = wasp_needs_flip_check(idx, aln, oriented_pos, raw_seq.len(), cfg, decoy_mask);
     if !risky {
-        let h = idx.header();
-        let k = h.minimizer_k as usize;
-        let w = h.minimizer_w as usize;
-        let hash_bits = idx.hash_bits();
-        let win_lo = raw_pos.saturating_sub(k + w);
-        let win_hi = (raw_pos + k + w).min(flipped.len());
-        if win_hi >= win_lo + k {
-            let mut mkeys = Vec::new();
-            let mut mins = Vec::new();
-            extract_read_minimizers_clean(&flipped[win_lo..win_hi], k, w, hash_bits, &mut mkeys, &mut mins);
-            let table = idx.minimizer_table();
-            for m in &mins {
-                if let Some(slot) = table.lookup_raw_slot(m.hash) {
-                    if (slot >> 63) != 0 || (slot & SLOT_HAS_DECOY_BIT) != 0 {
-                        risky = true;
-                        break;
-                    }
-                }
-            }
+        let mut mkeys = Vec::new();
+        let mut mins = Vec::new();
+        if window_has_multi_or_decoy_minimizer(idx, raw_seq, raw_pos, &mut mkeys, &mut mins)
+            || window_has_multi_or_decoy_minimizer(idx, &flipped, raw_pos, &mut mkeys, &mut mins)
+        {
+            risky = true;
         }
     }
 
@@ -278,16 +282,28 @@ pub fn wasp_verify_paired_flips(
         (&pa.mate_3p, &pa.mate_5p)
     };
 
-    let mut risky = false;
-    for &(pos, _) in r1_flips {
-        let op = if aln_r1.read_is_sense {
-            pos
-        } else {
-            r1_raw.len() - 1 - pos
-        };
-        if wasp_needs_flip_check(idx, aln_r1, op, r1_raw.len(), cfg, decoy_mask) {
-            risky = true;
-            break;
+    let mm_drop = (cfg.match_score - cfg.mismatch_penalty).max(1);
+    let total_flips = r1_flips.len() + r2_flips.len();
+    let mut risky = pa.score
+        <= min_valid_score(r1_raw.len(), cfg)
+            + min_valid_score(r2_raw.len(), cfg)
+            + (total_flips as i32).max(1).saturating_mul(mm_drop);
+    let mut mkeys = Vec::new();
+    let mut mins = Vec::new();
+    if !risky {
+        for &(pos, _) in r1_flips {
+            let op = if aln_r1.read_is_sense {
+                pos
+            } else {
+                r1_raw.len() - 1 - pos
+            };
+            if wasp_needs_flip_check_n(idx, aln_r1, op, r1_raw.len(), r1_flips.len(), cfg, decoy_mask)
+                || window_has_multi_or_decoy_minimizer(idx, r1_raw, pos, &mut mkeys, &mut mins)
+                || window_has_multi_or_decoy_minimizer(idx, &f1, pos, &mut mkeys, &mut mins)
+            {
+                risky = true;
+                break;
+            }
         }
     }
     if !risky {
@@ -297,7 +313,10 @@ pub fn wasp_verify_paired_flips(
             } else {
                 r2_raw.len() - 1 - pos
             };
-            if wasp_needs_flip_check(idx, aln_r2, op, r2_raw.len(), cfg, decoy_mask) {
+            if wasp_needs_flip_check_n(idx, aln_r2, op, r2_raw.len(), r2_flips.len(), cfg, decoy_mask)
+                || window_has_multi_or_decoy_minimizer(idx, r2_raw, pos, &mut mkeys, &mut mins)
+                || window_has_multi_or_decoy_minimizer(idx, &f2, pos, &mut mkeys, &mut mins)
+            {
                 risky = true;
                 break;
             }
@@ -411,7 +430,7 @@ pub(crate) fn wasp_verify_single_flips_strict(
             } else {
                 raw_seq.len() - 1 - pos
             };
-            if wasp_needs_flip_check(idx, aln, op, raw_seq.len(), cfg, decoy_mask)
+            if wasp_needs_flip_check_n(idx, aln, op, raw_seq.len(), flips.len(), cfg, decoy_mask)
                 || window_has_multi_or_decoy_minimizer(
                     idx,
                     raw_seq,
@@ -504,7 +523,13 @@ pub(crate) fn wasp_verify_paired_flips_strict(
         (&pa.mate_3p, &pa.mate_5p)
     };
 
-    let mut risky = wasp_risky_competitor;
+    let mm_drop = (cfg.match_score - cfg.mismatch_penalty).max(1);
+    let total_flips = r1_flips.len() + r2_flips.len();
+    let mut risky = wasp_risky_competitor
+        || pa.score
+            <= min_valid_score(r1_raw.len(), cfg)
+                + min_valid_score(r2_raw.len(), cfg)
+                + (total_flips as i32).max(1).saturating_mul(mm_drop);
     if !risky {
         for &(pos, _) in r1_flips {
             let op = if aln_r1.read_is_sense {
@@ -512,7 +537,7 @@ pub(crate) fn wasp_verify_paired_flips_strict(
             } else {
                 r1_raw.len() - 1 - pos
             };
-            if wasp_needs_flip_check(idx, aln_r1, op, r1_raw.len(), cfg, decoy_mask)
+            if wasp_needs_flip_check_n(idx, aln_r1, op, r1_raw.len(), r1_flips.len(), cfg, decoy_mask)
                 || window_has_multi_or_decoy_minimizer(
                     idx,
                     r1_raw,
@@ -540,7 +565,7 @@ pub(crate) fn wasp_verify_paired_flips_strict(
             } else {
                 r2_raw.len() - 1 - pos
             };
-            if wasp_needs_flip_check(idx, aln_r2, op, r2_raw.len(), cfg, decoy_mask)
+            if wasp_needs_flip_check_n(idx, aln_r2, op, r2_raw.len(), r2_flips.len(), cfg, decoy_mask)
                 || window_has_multi_or_decoy_minimizer(
                     idx,
                     r2_raw,
@@ -903,12 +928,10 @@ pub fn call_ase<A: AlleleObsStore>(
                     }
                     (w_ref, w_alt, w_dp)
                 } else {
-                    let dp = profile.depths.genomic_depth(idx, cid, pos).max(best_cnt_raw);
-                    if dp < cfg.min_dp {
-                        return;
-                    }
-                    let ref_cnt = dp.saturating_sub(best_cnt_raw);
-                    if ref_cnt < cfg.min_minor_count {
+                    let raw_dp = profile.depths.genomic_depth(idx, cid, pos).max(obs.tot_alt);
+                    let ref_cnt = raw_dp.saturating_sub(obs.tot_alt);
+                    let dp = ref_cnt.saturating_add(best_cnt_raw);
+                    if dp < cfg.min_dp || ref_cnt < cfg.min_minor_count {
                         return;
                     }
                     (ref_cnt, best_cnt_raw, dp)

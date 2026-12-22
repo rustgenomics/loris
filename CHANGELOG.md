@@ -4,6 +4,28 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.6] - 2026-12-22
+
+### Fixed & Improved
+- **Splice-flank & long-ITD rescue (`rescue.rs`):**
+  - Replaced the 70% consensus cutoff with direct per-position `pos_votes_at(d)` verification, recovering heterozygous `30–70%` VAF canonical splice-flank mutations on both strands (`ov >= 12` with relative depth floor and single low-depth tail-anomaly tolerance).
+  - Removed the `total_clips <= 64` cap and widened `FullClipCluster::pos_votes` to `u32` (preventing `u16` wraparound at ultra-deep `>65k`-clip loci).
+  - Protected canonical `±1–2 bp` GT/AG driver mutations from non-canonical ADAR1 `A>G`/`T>C` editing-pair vetoes, single-SNP cis-phased germline vetoes, and `Hap20Sketch` overflow fail-closed drops, while continuing to veto non-canonical 2+ editing clusters, 2-mismatch non-canonical cis paralogs, and 3+ mismatch paralogs.
+  - Fixed long-ITD non-templated spacer ordering on both `+` and `-` strands, left-normalized every `LongItdCall` via `indel::left_normalize_indel` before reciprocal deduplication, and added a `-`-strand exon-boundary anchor guard.
+- **Single-pass `--emit-langur-quant` parity (`loris-cli`):**
+  - Inherited `QuantConfig::default()` (`chunk_size = 16_384`, `chunks_per_wave = 32`), wired `record_{single,paired}_multi_with_apa`, and aligned `.map.gz` `index_label` with standalone `langur quant` for 100% SHA-256 parity across all 6 outputs (including `.map.gz`) and `-t 1/4/8` on multi-wave PE & SE inputs.
+- **Gapped-segment pileup & speedup (`pileup.rs`):**
+  - Extracted gap-margin-trimmed (`±2 bp`) `CigarOp::M` base coordinates whenever `seg.indels > 0`, recovering cis-linked SNVs and accurate depths/ASE around indels without admitting gap-adjacent artifacts.
+  - Moved `align_gapped_seg_cigar` DP/trace scratch buffers into `WorkerState::gapped_scratch` with O(1) row-slice swaps and 4-bp-guarded prefix/suffix trimming (`2.3×` faster gapped-read pipeline).
+- **Gene fusions (`fusion.rs`):**
+  - Added `align_single_read` clipped-split fallback for unmapped multi-exon spliced-skipping fusion reads (with `other_clip <= 8` and `partner_outer_clip <= 8` guards rejecting 3-piece junk chimeras) and clamped microhomology slides strictly inside terminal `AlignSeg` CSG nodes.
+  - Fixed spanning-only breakpoint `a_end.saturating_sub(1)` and `-`-strand fallback coordinates, and upgraded `is_paralog_family_pair` to `>= 3`-char pseudogene stems plus shorter-k multi-kmer homology (`shared_13 >= 10` for 3-char digit stems) — filtering 0/50 paralogues while preserving `RUNX1::RUNX1T1`, `FGFR1OP::FGFR1`, and `NUP98::NUP214`.
+- **WASP, multiallelic `ref_cnt`, `compare`, and CNV (`ase.rs`, `variants.rs`, `compare.rs`, `cnv.rs`, `cis_splice.rs`):**
+  - Scaled multi-SNP WASP flip triggers by `(n_flips as i32).max(1) * mm_drop` and added `window_has_multi_or_decoy_minimizer` checks to public `wasp_verify_single_flip` and `wasp_verify_paired_flips`.
+  - Computed true multiallelic `ref_cnt = dp.saturating_sub(tot_alt)` consistently across `variants.rs`, `ase.rs`, `compare.rs` (`Delta_ASE`, Fisher 2×2, VCF `AD`), and `cnv.rs` (het BAF anchors and `hom_alt_snps`).
+  - Symmetrized Case-vs-Control `compare_profiles` (including low-depth calls below `min_control_dp`), prioritized Lindeboom `nmd_escape` over `is_nmd_sensitive` in `compare` `NMD_Status`, reported `hom_both_count` in `compare.qc.tsv`, excluded `"MT"` contigs from autosomal CNV, and hardened deterministic sort tie-breakers.
+- **Dependencies:** Upgraded to `genomics-core`, `genomics-anno`, `genomics-qc` `0.4.4` and `langur-core` `1.8.7` (`default-features = false`).
+
 ## [0.4.5] - 2026-12-21
 
 ### Performance & Changed

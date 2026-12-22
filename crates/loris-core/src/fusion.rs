@@ -262,37 +262,92 @@ fn is_immune_or_ribo_name(gname: &str) -> bool {
         || u.starts_with("RNA5S")
 }
 
-fn is_paralog_family_pair(name_a: &str, name_b: &str) -> bool {
-    let norm = |s: &str| -> String {
-        let base = s.split('-').next().unwrap_or(s).to_ascii_uppercase();
-        base.trim_end_matches(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit())
-            .to_owned()
-    };
+/// Returns `true` if `s` is an explicit pseudogene suffix `P<digits>` (e.g. `P1`, `P5`, `P12`).
+#[inline]
+fn is_pseudogene_suffix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0] == b'P' && b[1..].iter().all(u8::is_ascii_digit)
+}
+
+/// Strip a trailing `P<digits>` pseudogene suffix if present, returning the parent stem.
+#[inline]
+fn strip_pseudogene_suffix(s: &str) -> Option<&str> {
+    let p_pos = s.rfind('P')?;
+    if p_pos >= 3 && is_pseudogene_suffix(&s[p_pos..]) {
+        Some(&s[..p_pos])
+    } else {
+        None
+    }
+}
+
+/// Check if two gene symbols form a paralogous gene-family or pseudogene pair.
+///
+/// Explicit parent/pseudogene pairs with `>= 3`-character stems (`FTL`/`FTLP3`, `UBB`/`UBBP4`,
+/// `PTEN`/`PTENP1`, `MYL6`/`MYL6P5`, `PTENP1`/`PTENP2`) are always flagged; other symbol-family
+/// heuristics (e.g. `KRT6A`/`KRT6B`, `HBA1`/`HBA2`, `TPM3`/`TPM4`, `ZNF33A`/`ZNF33B`) require
+/// robust shorter-k sequence homology (`has_seq_homology`: `shared_13 >= 10 || shared_11 >= 25`,
+/// or `has_13mer_homology`: `shared_13 >= 10` for 3-character digit-stripped stems like `"NUP"`
+/// in `NUP98::NUP214` so FG-repeat 11-mers never trigger false positives when `shared_13 == 0`).
+fn is_paralog_family_pair(
+    name_a: &str,
+    name_b: &str,
+    has_seq_homology: bool,
+    has_13mer_homology: bool,
+) -> bool {
     let a_up = name_a.to_ascii_uppercase();
     let b_up = name_b.to_ascii_uppercase();
-    // Catch identical gene-family prefix before trailing single-letter/digit paralog suffix (e.g. ZNF33A/ZNF33B, TMEM14B/TMEM14C, BOLA2-SMG1P6/BOLA2B)
     let root_a = a_up.split('-').next().unwrap_or(&a_up);
     let root_b = b_up.split('-').next().unwrap_or(&b_up);
-    if root_a.len() >= 4 && root_b.len() >= 4 {
-        // Catch pseudogene pairs like `MYL6` / `MYL6P5`, `PTEN` / `PTENP1`, `GAPDH` / `GAPDHP1`
-        if root_a.starts_with(root_b) || root_b.starts_with(root_a) {
-            return true;
+    if root_a.len() >= 3 && root_b.len() >= 3 {
+        // Explicit pseudogene pairs like `FTL`/`FTLP3`, `UBB`/`UBBP4`, `PTEN`/`PTENP1`, `PTENP1`/`PTENP2`
+        if let Some(suf) = root_a.strip_prefix(root_b) {
+            if is_pseudogene_suffix(suf) {
+                return true;
+            }
         }
-        let stem_a = root_a.trim_end_matches(|c: char| c.is_ascii_uppercase());
-        let stem_b = root_b.trim_end_matches(|c: char| c.is_ascii_uppercase());
-        if stem_a.len() >= 4 && stem_a == stem_b {
-            return true;
+        if let Some(suf) = root_b.strip_prefix(root_a) {
+            if is_pseudogene_suffix(suf) {
+                return true;
+            }
         }
-        let pref = root_a
-            .bytes()
-            .zip(root_b.bytes())
-            .take_while(|(x, y)| x == y)
-            .count();
-        if pref >= 5 && pref + 2 >= root_a.len().max(root_b.len()) {
-            return true;
+        if let (Some(pa), Some(pb)) = (
+            strip_pseudogene_suffix(root_a),
+            strip_pseudogene_suffix(root_b),
+        ) {
+            if pa.len() >= 3 && pa == pb {
+                return true;
+            }
+        }
+        // Other symbol-family heuristics require multi-kmer sequence homology (`has_seq_homology`)
+        // to catch 90–95% identity paralogs (`KRT6A::KRT6B`, `HBA1::HBA2`, `TPM3::TPM4`) without
+        // dropping unrelated fusions like `RUNX1::RUNX1T1` (even with 1 accidental 17-mer) or
+        // `NUP98::NUP214` (short 3-char `"NUP"` digit stem with FG-repeat 11-mers only).
+        if has_seq_homology {
+            if root_a.starts_with(root_b) || root_b.starts_with(root_a) {
+                return true;
+            }
+            let stem_alpha_a = root_a.trim_end_matches(|c: char| c.is_ascii_uppercase());
+            let stem_alpha_b = root_b.trim_end_matches(|c: char| c.is_ascii_uppercase());
+            if stem_alpha_a.len() >= 3 && stem_alpha_a == stem_alpha_b {
+                return true;
+            }
+            let stem_digit_a = root_a.trim_end_matches(|c: char| c.is_ascii_digit());
+            let stem_digit_b = root_b.trim_end_matches(|c: char| c.is_ascii_digit());
+            if stem_digit_a == stem_digit_b
+                && (stem_digit_a.len() >= 4 || (stem_digit_a.len() == 3 && has_13mer_homology))
+            {
+                return true;
+            }
+            let pref = root_a
+                .bytes()
+                .zip(root_b.bytes())
+                .take_while(|(x, y)| x == y)
+                .count();
+            if pref >= 5 && pref + 2 >= root_a.len().max(root_b.len()) {
+                return true;
+            }
         }
     }
-    let _ = norm;
     false
 }
 
@@ -330,6 +385,12 @@ fn detect_clipped_mapped_read_fusion(
     if aligned_len < MIN_SPLIT_ANCHOR {
         return None;
     }
+    // Require the aligned primary anchor itself to be high-identity (`>= 85%` of `aligned_len`)
+    // so lowered-threshold clipped-split fallback alignments never admit noisy anchors.
+    let min_primary_sc = ((aligned_len as f32) * (cfg.match_score as f32) * 0.85).floor() as i32;
+    if aln.score < min_primary_sc {
+        return None;
+    }
     let primary_gid = aln.gene_id;
     if is_excluded_chrom_or_gene(idx, primary_gid) {
         return None;
@@ -344,13 +405,15 @@ fn detect_clipped_mapped_read_fusion(
         return None;
     }
 
-    // Align ONLY the clipped tail (>= 20 bp) to find the partner gene (fast, only triggers on large clips!)
-    let (clip_is_right, clip_slice) = if right_clip >= left_clip {
-        (true, &orient_buf[read_end..])
+    // Align ONLY the clipped tail (>= 20 bp) to find the partner gene (fast, only triggers on large clips!).
+    // Reject 3-piece junk chimeras whose primary anchor carries a large soft-clip (`> 8 bp`) on the
+    // opposite end from the fusion breakpoint.
+    let (clip_is_right, clip_slice, other_clip) = if right_clip >= left_clip {
+        (true, &orient_buf[read_end..], left_clip)
     } else {
-        (false, &orient_buf[..left_clip])
+        (false, &orient_buf[..left_clip], right_clip)
     };
-    if clip_slice.len() < MIN_SPLIT_ANCHOR {
+    if clip_slice.len() < MIN_SPLIT_ANCHOR || other_clip > 8 {
         return None;
     }
 
@@ -374,18 +437,19 @@ fn detect_clipped_mapped_read_fusion(
     if partner.score < min_clip_sc || !partner.read_is_sense {
         return None;
     }
-    // Require partner alignment to abut the breakpoint (no large unaligned gap/adapter at junction)
-    // and retain >= MIN_SPLIT_ANCHOR aligned bases inside the clipped tail.
-    let partner_jnc_gap = if clip_is_right {
-        partner.soft_left as usize
+    // Require partner alignment to abut the breakpoint (no large unaligned gap/adapter at junction),
+    // have no large distal junk clip (`partner_outer_clip <= 8`), and retain >= MIN_SPLIT_ANCHOR
+    // aligned bases inside the clipped tail.
+    let (partner_jnc_gap, partner_outer_clip) = if clip_is_right {
+        (partner.soft_left as usize, partner.soft_right as usize)
     } else {
-        partner.soft_right as usize
+        (partner.soft_right as usize, partner.soft_left as usize)
     };
     let partner_aligned_len = clip_slice
         .len()
         .saturating_sub(partner.soft_left as usize)
         .saturating_sub(partner.soft_right as usize);
-    if partner_jnc_gap > 4 || partner_aligned_len < MIN_SPLIT_ANCHOR {
+    if partner_jnc_gap > 4 || partner_outer_clip > 8 || partner_aligned_len < MIN_SPLIT_ANCHOR {
         return None;
     }
     let partner_gid = partner.gene_id;
@@ -396,26 +460,67 @@ fn detect_clipped_mapped_read_fusion(
     }
 
     // Order (5' partner = gene_a, 3' partner = gene_b) and slide cut across microhomology
-    // to snap cleanly onto exact CSG exon boundaries when bases match both partners.
-    let (ga, gb, a_csg_off_approx, b_csg_off_approx, cut_approx, a_start, b_start) = if clip_is_right {
+    // strictly inside each partner's terminal `AlignSeg` CSG node (so spliced reads that skipped
+    // an alternative exon never slide across a splice junction into a skipped exon).
+    let (
+        ga,
+        gb,
+        a_csg_off_approx,
+        b_csg_off_approx,
+        cut_approx,
+        a_start,
+        b_start,
+        a_node_lo,
+        a_node_hi,
+        b_node_lo,
+        b_node_hi,
+    ) = if clip_is_right {
         let n_a = idx.gene_nodes(primary_gid);
         let n_b = idx.gene_nodes(partner_gid);
-        let a_end = n_a[aln.last_node() as usize].gene_seq_offset + aln.end_offset_in_last_node();
-        let b_beg = n_b[partner.first_node() as usize].gene_seq_offset + partner.start_offset_in_first_node();
+        let nd_a = &n_a[aln.last_node() as usize];
+        let nd_b = &n_b[partner.first_node() as usize];
+        let a_end = nd_a.gene_seq_offset + aln.end_offset_in_last_node();
+        let b_beg = nd_b.gene_seq_offset + partner.start_offset_in_first_node();
         let a_off = a_end.saturating_sub(1);
         let a_st = (a_off as i64) + 1 - (read_end as i64);
         let b_st = (b_beg as i64) - ((read_end + partner.soft_left as usize) as i64);
-        (primary_gid, partner_gid, a_off, b_beg, read_end, a_st, b_st)
+        (
+            primary_gid,
+            partner_gid,
+            a_off,
+            b_beg,
+            read_end,
+            a_st,
+            b_st,
+            nd_a.gene_seq_offset as i64,
+            (nd_a.gene_seq_offset + nd_a.len) as i64,
+            nd_b.gene_seq_offset as i64,
+            (nd_b.gene_seq_offset + nd_b.len) as i64,
+        )
     } else {
         let n_a = idx.gene_nodes(partner_gid);
         let n_b = idx.gene_nodes(primary_gid);
-        let a_end = n_a[partner.last_node() as usize].gene_seq_offset + partner.end_offset_in_last_node();
-        let b_beg = n_b[aln.first_node() as usize].gene_seq_offset + aln.start_offset_in_first_node();
+        let nd_a = &n_a[partner.last_node() as usize];
+        let nd_b = &n_b[aln.first_node() as usize];
+        let a_end = nd_a.gene_seq_offset + partner.end_offset_in_last_node();
+        let b_beg = nd_b.gene_seq_offset + aln.start_offset_in_first_node();
         let a_off = a_end.saturating_sub(1);
         let cut_a = left_clip.saturating_sub(partner.soft_right as usize);
         let a_st = (a_off as i64) + 1 - (cut_a as i64);
         let b_st = (b_beg as i64) - (left_clip as i64);
-        (partner_gid, primary_gid, a_off, b_beg, left_clip, a_st, b_st)
+        (
+            partner_gid,
+            primary_gid,
+            a_off,
+            b_beg,
+            left_clip,
+            a_st,
+            b_st,
+            nd_a.gene_seq_offset as i64,
+            (nd_a.gene_seq_offset + nd_a.len) as i64,
+            nd_b.gene_seq_offset as i64,
+            (nd_b.gene_seq_offset + nd_b.len) as i64,
+        )
     };
 
     let mut best_cut = cut_approx;
@@ -430,15 +535,21 @@ fn detect_clipped_mapped_read_fusion(
         let seq_b = idx.gene_seq(gb);
         let lo_cut = cut_approx.saturating_sub(8).max(MIN_SPLIT_ANCHOR);
         let hi_cut = (cut_approx + 8).min(rlen - MIN_SPLIT_ANCHOR);
-        let win_lo = lo_cut.saturating_sub(6);
-        let win_hi = (hi_cut + 6).min(rlen);
+        let win_lo = lo_cut
+            .saturating_sub(6)
+            .max((a_node_lo - a_start).max(0) as usize);
+        let win_hi = (hi_cut + 6)
+            .min(rlen)
+            .min((b_node_hi - b_start).max(0) as usize);
         let mut best_win_score = i32::MIN;
         for cut in lo_cut..=hi_cut {
             let a_end_i = a_start + (cut as i64) - 1;
             let b_beg_i = b_start + (cut as i64);
-            if a_end_i < 0
+            if a_end_i < a_node_lo
+                || a_end_i >= a_node_hi
+                || b_beg_i < b_node_lo
+                || b_beg_i >= b_node_hi
                 || (a_end_i as usize) >= seq_a.len()
-                || b_beg_i < 0
                 || (b_beg_i as usize) >= seq_b.len()
             {
                 continue;
@@ -452,13 +563,13 @@ fn detect_clipped_mapped_read_fusion(
             let mut sc = 0i32;
             for (p, &ob) in orient_buf.iter().enumerate().take(cut).skip(win_lo) {
                 let ai = a_start + (p as i64);
-                if ai >= 0 && (ai as usize) < seq_a.len() && seq_a[ai as usize] == ob {
+                if ai >= a_node_lo && ai < a_node_hi && (ai as usize) < seq_a.len() && seq_a[ai as usize] == ob {
                     sc += 1;
                 }
             }
             for (p, &ob) in orient_buf.iter().enumerate().take(win_hi).skip(cut) {
                 let bi = b_start + (p as i64);
-                if bi >= 0 && (bi as usize) < seq_b.len() && seq_b[bi as usize] == ob {
+                if bi >= b_node_lo && bi < b_node_hi && (bi as usize) < seq_b.len() && seq_b[bi as usize] == ob {
                     sc += 1;
                 }
             }
@@ -933,6 +1044,66 @@ fn detect_split_fusion_on_read(
     })
 }
 
+/// Fallback for unmapped mates with `>= 2` seeded gene candidates where single-diagonal
+/// `detect_split_fusion_on_read` failed (e.g., split-fusion read crossing an alternative-splicing
+/// exon-skipping junction inside the 5' or 3' partner): aligns the read via CSG spliced alignment
+/// and routes any primary hit carrying `soft_left >= 20 || soft_right >= 20` through
+/// `detect_clipped_mapped_read_fusion`.
+#[allow(clippy::too_many_arguments)]
+fn try_clipped_split_fallback(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    raw_seq: &[u8],
+    expected_sense: Option<bool>,
+    cfg: &AlignConfig,
+    paralog_margin: i32,
+    decoy_margin: i32,
+    scratch: &mut AlignScratch,
+    orient_buf: &mut Vec<u8>,
+) -> Option<PendingSplitCandidate> {
+    if raw_seq.len() < 2 * MIN_SPLIT_ANCHOR {
+        return None;
+    }
+    let mut se_cfg = cfg.clone();
+    se_cfg.strand_mode = StrandMode::Unstranded;
+    se_cfg.adapter_rescue = false;
+    se_cfg.min_score_frac = se_cfg.min_score_frac.min(0.45);
+    let out = align_single_read(idx, raw_seq, &se_cfg, scratch);
+    let VariantFilterOutcome::Pass { primary, .. } = filter_single_for_variants(
+        idx,
+        decoy_mask,
+        out,
+        raw_seq,
+        &se_cfg,
+        paralog_margin,
+        decoy_margin,
+        scratch,
+    ) else {
+        return None;
+    };
+    if let Some(exp) = expected_sense {
+        if primary.read_is_sense != exp {
+            return None;
+        }
+    }
+    if (primary.soft_left as usize) < MIN_SPLIT_ANCHOR
+        && (primary.soft_right as usize) < MIN_SPLIT_ANCHOR
+    {
+        return None;
+    }
+    detect_clipped_mapped_read_fusion(
+        idx,
+        decoy_mask,
+        &primary,
+        raw_seq,
+        cfg,
+        paralog_margin,
+        decoy_margin,
+        scratch,
+        orient_buf,
+    )
+}
+
 /// Screen an unmapped PE fragment `(s1, s2)` for BOTH split-junction reads and discordant
 /// inter-genic spanning mate pairs. Uses `scratch.seed` / `scratch.seed_r2` already populated by
 /// `align_paired_reads` before any extra single-mate alignment is attempted!
@@ -950,7 +1121,9 @@ pub fn screen_unmapped_pair_for_fusions(
     acc: &mut FusionAccum,
 ) {
     // 1. Check split-junction fusion on R1 and R2 using already-computed seed workspaces (zero extra seeding!)
-    let pend_r1 = if scratch.seed.gene_candidates.len() >= 2 {
+    let r1_multi_cands = scratch.seed.gene_candidates.len() >= 2;
+    let r2_multi_cands = scratch.seed_r2.gene_candidates.len() >= 2;
+    let pend_r1 = if r1_multi_cands {
         detect_split_fusion_on_read(
             idx,
             decoy_mask,
@@ -962,7 +1135,7 @@ pub fn screen_unmapped_pair_for_fusions(
     } else {
         None
     };
-    let pend_r2 = if scratch.seed_r2.gene_candidates.len() >= 2 {
+    let pend_r2 = if r2_multi_cands {
         detect_split_fusion_on_read(
             idx,
             decoy_mask,
@@ -975,7 +1148,7 @@ pub fn screen_unmapped_pair_for_fusions(
         None
     };
 
-    // Snapshot spanning-pair pre-filter state BEFORE decoy verification mutates `scratch`!
+    // Snapshot spanning-pair pre-filter state BEFORE decoy verification or clipped fallback mutates `scratch`!
     let span_prefilter = match (
         scratch.seed.gene_candidates.first(),
         scratch.seed_r2.gene_candidates.first(),
@@ -1032,8 +1205,41 @@ pub fn screen_unmapped_pair_for_fusions(
                 ));
         if ok_b { Some(cand) } else { None }
     };
-    let ok_r1 = verify_opt(pend_r1, s1);
-    let ok_r2 = verify_opt(pend_r2, s2);
+    let (exp_s1, exp_s2) = match cfg.strand_mode {
+        StrandMode::ForwardFR => (Some(true), Some(false)),
+        StrandMode::ReverseRF => (Some(false), Some(true)),
+        StrandMode::Unstranded | StrandMode::Auto => (None, None),
+    };
+    let mut ok_r1 = verify_opt(pend_r1, s1);
+    let mut ok_r2 = verify_opt(pend_r2, s2);
+    // Clipped-mapped fallback for multi-exon spliced-skipping split reads that crossed an
+    // alternative-splicing junction inside one partner (so single-diagonal seeding missed them).
+    if ok_r1.is_none() && r1_multi_cands {
+        ok_r1 = try_clipped_split_fallback(
+            idx,
+            decoy_mask,
+            s1,
+            exp_s1,
+            cfg,
+            paralog_margin,
+            decoy_margin,
+            scratch,
+            orient_buf,
+        );
+    }
+    if ok_r2.is_none() && r2_multi_cands {
+        ok_r2 = try_clipped_split_fallback(
+            idx,
+            decoy_mask,
+            s2,
+            exp_s2,
+            cfg,
+            paralog_margin,
+            decoy_margin,
+            scratch,
+            orient_buf,
+        );
+    }
     // Deduplicate overlapping R1+R2 split hits on the same PE fragment!
     record_pair_split_candidates(ok_r1, ok_r2, acc);
 
@@ -1184,7 +1390,8 @@ pub fn screen_unmapped_pair_for_fusions(
     let a_end = n5
         .get(m5.last_node() as usize)
         .map(|nd| nd.gene_seq_offset + m5.end_offset_in_last_node())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .saturating_sub(1);
     let b_beg = n3
         .get(m3.first_node() as usize)
         .map(|nd| nd.gene_seq_offset + m3.start_offset_in_first_node())
@@ -1261,17 +1468,41 @@ pub fn screen_unmapped_single_for_fusions(
                         ));
                 if ok_b {
                     record_pending_split(&cand, acc);
+                    return;
                 }
             }
+        }
+        let exp_s = match cfg.strand_mode {
+            StrandMode::ForwardFR => Some(true),
+            StrandMode::ReverseRF => Some(false),
+            StrandMode::Unstranded | StrandMode::Auto => None,
+        };
+        if let Some(cand) = try_clipped_split_fallback(
+            idx,
+            decoy_mask,
+            s,
+            exp_s,
+            cfg,
+            paralog_margin,
+            decoy_margin,
+            scratch,
+            orient_buf,
+        ) {
+            record_pending_split(&cand, acc);
         }
     }
 }
 
-/// Count shared canonical 17-mers between `seq_a` and `seq_b` windows around the breakpoint to catch paralogs.
-fn count_shared_17mers(seq_a: &[u8], center_a: usize, seq_b: &[u8], center_b: usize, half_win: usize) -> usize {
-    const K: usize = 17;
-    const MASK: u64 = (1u64 << (2 * K)) - 1;
-    const RC_SHIFT: u32 = (2 * (K - 1)) as u32;
+/// Count shared canonical `K`-mers between `seq_a` and `seq_b` windows around the breakpoint.
+fn count_shared_kmers<const K: usize>(
+    seq_a: &[u8],
+    center_a: usize,
+    seq_b: &[u8],
+    center_b: usize,
+    half_win: usize,
+) -> usize {
+    let mask: u64 = (1u64 << (2 * K)) - 1;
+    let rc_shift: u32 = (2 * (K - 1)) as u32;
 
     let collect_win = |seq: &[u8], center: usize| -> FxHashSet<u64> {
         let mut set = FxHashSet::default();
@@ -1291,8 +1522,8 @@ fn count_shared_17mers(seq_a: &[u8], center_a: usize, seq_b: &[u8], center_b: us
                 continue;
             };
             let cu = c as u64;
-            fwd = ((fwd << 2) | cu) & MASK;
-            rc = (rc >> 2) | ((3 - cu) << RC_SHIFT);
+            fwd = ((fwd << 2) | cu) & mask;
+            rc = (rc >> 2) | ((3 - cu) << rc_shift);
             valid += 1;
             if valid >= K {
                 set.insert(fwd.min(rc));
@@ -1307,6 +1538,17 @@ fn count_shared_17mers(seq_a: &[u8], center_a: usize, seq_b: &[u8], center_b: us
     }
     let sb = collect_win(seq_b, center_b);
     sa.intersection(&sb).count()
+}
+
+/// Count shared canonical 17-mers between `seq_a` and `seq_b` windows around the breakpoint to catch paralogs.
+fn count_shared_17mers(
+    seq_a: &[u8],
+    center_a: usize,
+    seq_b: &[u8],
+    center_b: usize,
+    half_win: usize,
+) -> usize {
+    count_shared_kmers::<17>(seq_a, center_a, seq_b, center_b, half_win)
 }
 
 /// Intermediate gene-fusion candidates extracted from `FusionAccum` before ORF reading-frame
@@ -1431,10 +1673,22 @@ pub fn extract_fusion_candidates(
             } else if let Some(sp) = span_opt {
                 let gpos_a = csg_off_to_genomic(idx, ga, sp.a_max_csg_off)
                     .map(|x| x.0)
-                    .unwrap_or(genes[ga as usize].genomic_end);
+                    .unwrap_or_else(|| {
+                        if genes[ga as usize].is_pos_strand() {
+                            genes[ga as usize].genomic_end
+                        } else {
+                            genes[ga as usize].genomic_start
+                        }
+                    });
                 let gpos_b = csg_off_to_genomic(idx, gb, sp.b_min_csg_off)
                     .map(|x| x.0)
-                    .unwrap_or(genes[gb as usize].genomic_start);
+                    .unwrap_or_else(|| {
+                        if genes[gb as usize].is_pos_strand() {
+                            genes[gb as usize].genomic_start
+                        } else {
+                            genes[gb as usize].genomic_end
+                        }
+                    });
                 (
                     0,
                     0,
@@ -1497,9 +1751,21 @@ pub fn extract_fusion_candidates(
             }
         }
 
-        // Paralog / homologous-exon 17-mer overlap & gene-family guard
-        let shared_17 = count_shared_17mers(idx.gene_seq(ga), csg_a, idx.gene_seq(gb), csg_b, 400);
-        if shared_17 > cfg.max_shared_17mers || is_paralog_family_pair(name_a, name_b) {
+        // Paralog / homologous-exon k-mer overlap & gene-family guard.
+        // Shorter-k multi-kmer homology (`shared_13 >= 10 || shared_11 >= 25`) catches 90–95%
+        // identity paralogs (`KRT6A::KRT6B`, `HBA1::HBA2`, `TPM3::TPM4`) that share 0 17-mers,
+        // while staying immune to 1 accidental 17-mer (only 5 13-mers / 7 11-mers) in unrelated
+        // fusions like `RUNX1::RUNX1T1`.
+        let seq_a = idx.gene_seq(ga);
+        let seq_b = idx.gene_seq(gb);
+        let shared_17 = count_shared_17mers(seq_a, csg_a, seq_b, csg_b, 400);
+        let has_13mer_homology = shared_17 > cfg.max_shared_17mers
+            || count_shared_kmers::<13>(seq_a, csg_a, seq_b, csg_b, 400) >= 10;
+        let has_seq_homology = has_13mer_homology
+            || count_shared_kmers::<11>(seq_a, csg_a, seq_b, csg_b, 400) >= 25;
+        if shared_17 > cfg.max_shared_17mers
+            || is_paralog_family_pair(name_a, name_b, has_seq_homology, has_13mer_homology)
+        {
             filters.push("HOMOLOGOUS_PARTNERS");
         }
 

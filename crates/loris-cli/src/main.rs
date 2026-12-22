@@ -2009,21 +2009,14 @@ fn run(cli: Cli) -> Result<()> {
             };
             cfg.align.strand_mode = strand_mode;
 
-            let n_threads = rayon::current_num_threads().max(1);
             let joint_quant = emit_langur_quant.map(|q_prefix| {
                 let mut qcfg = QuantConfig {
                     r1: r1.clone(),
                     r2: r2.clone(),
                     interleaved,
                     out_prefix: q_prefix,
-                    index_label: index
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("graph.lidx")
-                        .to_owned(),
+                    index_label: index.display().to_string(),
                     bias_correct: !no_biascorrect,
-                    chunk_size: 16_384,
-                    chunks_per_wave: n_threads.clamp(4, 16),
                     ..QuantConfig::default()
                 };
                 qcfg.align.strand_mode = strand_mode;

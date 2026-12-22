@@ -648,7 +648,7 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
             if auto_num.is_none() && !is_chrx {
                 continue;
             }
-        } else if canon == "Y" || canon == "M" {
+        } else if canon == "Y" || canon == "M" || canon == "MT" {
             continue;
         }
 
@@ -830,8 +830,13 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
             return;
         }
 
-        let ref_cnt = dp.saturating_sub(best_cnt);
-        let vaf = (best_cnt as f64) / (dp as f64);
+        let ref_cnt = dp.saturating_sub(tot_alt);
+        let biallelic_dp = ref_cnt.saturating_add(best_cnt);
+        if biallelic_dp < cfg.min_baf_dp {
+            return;
+        }
+        let vaf = (best_cnt as f64) / (biallelic_dp as f64);
+        let total_vaf = (best_cnt as f64) / (dp as f64);
 
         let is_het = if is_confirmed_common_snp {
             ref_cnt >= 2 && (0.03..=0.97).contains(&vaf)
@@ -839,13 +844,14 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
             ref_cnt >= 4 && best_cnt >= 4 && (0.09..=0.91).contains(&vaf)
         };
         if is_het {
-            gene_obs[gi].het_snps.push((best_cnt, dp));
+            gene_obs[gi].het_snps.push((best_cnt, biallelic_dp));
             if !gene_obs[gi].is_chrx {
                 total_het_snps += 1;
-                baf_site_dps.push(dp);
+                baf_site_dps.push(biallelic_dp);
             }
-        } else if vaf >= 0.96
+        } else if total_vaf >= 0.96
             && ref_cnt <= 1
+            && tot_alt.saturating_sub(best_cnt) <= 1
             && dp >= 20
             && obs.best_uniq_starts >= 3
             && (!has_gnomad_db || is_confirmed_common_snp)

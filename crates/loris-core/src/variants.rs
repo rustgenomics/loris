@@ -218,6 +218,9 @@ pub struct VariantCall {
     pub alt_seq: String,
     pub is_indel: bool,
     pub dp: u32,
+    /// True reference-allele depth (`dp - total_alt_alleles` for SNVs, preventing multiallelic
+    /// `ALT2` reads from being miscounted as `REF` in VCF `AD`).
+    pub ref_count: u32,
     pub alt_count: u32,
     pub vaf: f64,
     pub qual: f64,
@@ -343,6 +346,7 @@ struct RawVariantCandidate {
     alt_seq: String,
     is_indel: bool,
     dp: u32,
+    ref_count: u32,
     alt_count: u32,
     vaf: f64,
     qual: f64,
@@ -409,6 +413,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                            alt_seq: String,
                            is_indel: bool,
                            dp: u32,
+                           ref_count: u32,
                            alt_count: u32,
                            alt_fwd: u32,
                            alt_rev: u32,
@@ -495,6 +500,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
             alt_seq,
             is_indel,
             dp,
+            ref_count,
             alt_count,
             vaf,
             qual,
@@ -566,6 +572,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                     ikey.alt_seq.as_str().to_owned(),
                     true,
                     dp,
+                    dp.saturating_sub(obs.alt_cnt),
                     obs.alt_cnt,
                     obs.alt_fwd,
                     obs.alt_rev,
@@ -605,6 +612,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                     itd.key.alt_seq.as_str().to_owned(),
                     true,
                     dp,
+                    dp.saturating_sub(itd.alt_count),
                     itd.alt_count,
                     itd.alt_fwd,
                     itd.alt_rev,
@@ -644,10 +652,11 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
         profile.allele_obs.for_each_summary(cfg.min_alt, |key, obs| {
             let (cid, pos) = unpack_genomic_key(key);
             let best_cnt = obs.best_cnt;
-            let dp = depths.genomic_depth(idx, cid, pos).max(best_cnt);
+            let dp = depths.genomic_depth(idx, cid, pos).max(obs.tot_alt);
             if dp < cfg.min_dp {
                 return;
             }
+            let ref_cnt = dp.saturating_sub(obs.tot_alt);
             let alt_char = decode_base_2bit(obs.best_b) as char;
             let ref_char = obs.ref_base as char;
             let mean_bq = (obs.best_bq_sum as f64) / (best_cnt as f64);
@@ -660,6 +669,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                 alt_char.to_string(),
                 false,
                 dp,
+                ref_cnt,
                 best_cnt,
                 obs.best_fwd,
                 obs.best_rev,
@@ -714,6 +724,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                 (sf.alt_base as char).to_string(),
                 false,
                 dp,
+                dp.saturating_sub(sf.alt_count),
                 sf.alt_count,
                 sf.alt_fwd,
                 sf.alt_rev,
@@ -1218,6 +1229,7 @@ pub fn finalize_variant_candidates(
             alt_seq: cand.alt_seq,
             is_indel: cand.is_indel,
             dp: cand.dp,
+            ref_count: cand.ref_count,
             alt_count: cand.alt_count,
             vaf: cand.vaf,
             qual: cand.qual,
@@ -1470,7 +1482,7 @@ pub fn write_variants_vcf_gz(
             info.push_str(&format!(";GNOMAD_AF={af:.5}"));
         }
         let gt = if c.vaf >= 0.85 { "1/1" } else { "0/1" };
-        let ref_dp = c.dp.saturating_sub(c.alt_count);
+        let ref_dp = c.ref_count;
         writeln!(
             w,
             "{}\t{}\t.\t{}\t{}\t{:.1}\t{}\t{}\tGT:DP:AD:AF\t{}:{}:{},{}:{:.4}",

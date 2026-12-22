@@ -531,7 +531,22 @@ chr1\tsim\texon\t2501\t3500\t.\t+\t.\tgene_id \"G_FLT3\"; transcript_id \"T_FLT3
                 calls.iter().filter(|c| c.is_indel).collect::<Vec<_>>()
             )
         });
-    assert!(itd.alt_seq[1..].starts_with("CGTACG"), "ITD alt_seq must preserve 6 bp non-templated spacer!");
+    // Verify applying the left-normalized VCF call to `wt_e1` reproduces `itd_e1` byte-for-byte
+    // (preserving the exact 6 bp non-templated spacer between the two tandem copies!).
+    let rel_pos = (itd.pos as usize) - 501; // 0-based offset inside `wt_e1 = chr1[500..1500]`
+    assert_eq!(
+        &wt_e1[rel_pos..rel_pos + itd.ref_seq.len()],
+        itd.ref_seq.as_bytes()
+    );
+    let mut reconstructed = Vec::with_capacity(itd_e1.len());
+    reconstructed.extend_from_slice(&wt_e1[..rel_pos]);
+    reconstructed.extend_from_slice(itd.alt_seq.as_bytes());
+    reconstructed.extend_from_slice(&wt_e1[rel_pos + itd.ref_seq.len()..]);
+    assert_eq!(
+        reconstructed, itd_e1,
+        "applying left-normalized ITD call ({}:{} {}->{}) to wt_e1 must reproduce itd_e1 with 6 bp spacer between tandem copies",
+        itd.chrom, itd.pos, itd.ref_seq, itd.alt_seq
+    );
 
     // 2. Canonical +1 G>A splice-donor mutation (pos 1501)
     let donor = calls
