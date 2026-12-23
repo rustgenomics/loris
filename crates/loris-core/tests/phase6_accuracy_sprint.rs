@@ -960,3 +960,160 @@ chr1\tsim\texon\t2401\t2800\t.\t+\t.\tgene_id \"G_SP\"; transcript_id \"T_SP\"; 
         "weak VAF=5% alt=4 common-gnomAD SNV must be filtered, got PASS"
     );
 }
+
+#[test]
+fn cnv_symmetric_exome_gnomad_loh_and_diploid_arm_rho_calibration() {
+    use loris_core::ase::AseResult;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = Rng64::new(2026_0622);
+
+    // 3 autosomes: chr1 (balanced diploid), chr2 (balanced diploid), chr3 (true cnLOH with
+    // exonic common HomAlt SNPs + non-gnomAD 3'-UTR het noise, plus aneuploid-inflated ASE rho=0.11).
+    let mut fasta = String::new();
+    let mut gtf = String::new();
+    let mut chrom_seqs: Vec<Vec<u8>> = Vec::new();
+    for (ci, cname) in ["chr1", "chr2", "chr3"].iter().enumerate() {
+        let seq = rng.random_dna(80_000);
+        fasta.push_str(&format!(">{cname}\n{}\n", std::str::from_utf8(&seq).unwrap()));
+        for gi in 0..16usize {
+            let s = 1_000 + gi * 4_500;
+            let e = s + 600;
+            gtf.push_str(&format!(
+                "{cname}\tsim\texon\t{s}\t{e}\t.\t+\t.\tgene_id \"G_{ci}_{gi}\"; transcript_id \"T_{ci}_{gi}\"; gene_name \"GENE_{ci}_{gi}\";\n"
+            ));
+        }
+        chrom_seqs.push(seq);
+    }
+    let (idx, _) = build_test_lidx(dir.path(), &fasta, &gtf);
+
+    // Build an exome-only gnomAD .gann covering ONLY offsets 100 and 200 (CDS) — NOT offsets 400/460 (3'-UTR)!
+    let gnomad_path = dir.path().join("exome_gnomad.tsv");
+    let mut gnomad_txt = String::from("Chrom\tPos\tRef\tAlt\tAF\n");
+    let mut allele_obs: FxHashMap<u64, AlleleObs> = FxHashMap::default();
+    let depth_store = GeneDepthStore::new(&idx);
+    let gene_tpm = vec![25.0f64; idx.genes().len()];
+
+    for (gid_idx, g) in idx.genes().iter().enumerate() {
+        let ci = g.chrom_id as usize;
+        let cname = idx.get_str(idx.chroms()[ci].name);
+        let nd = &idx.nodes()[g.node_offset as usize];
+        let is_loh_arm = ci == 2;
+        for (si, &off) in [100u32, 200u32, 400u32, 460u32].iter().enumerate() {
+            let pos = nd.genomic_coord + off;
+            let ref_b = chrom_seqs[ci][(pos - 1) as usize];
+            let alt_b = flip_base(ref_b);
+            let alt_code = encode_base_2bit(alt_b).unwrap() as usize;
+            let dp = 40u32;
+            let is_cds = si < 2;
+            if is_cds {
+                gnomad_txt.push_str(&format!(
+                    "{cname}\t{pos}\t{}\t{}\t0.25\n",
+                    ref_b as char, alt_b as char
+                ));
+            }
+            // Diploid arms (chr1, chr2): 1 CDS het + 1 CDS HomAlt + 2 non-gnomAD 3'-UTR hets.
+            // LOH arm (chr3): 2 CDS HomAlt (0 CDS hets!) + sparse non-gnomAD 3'-UTR noise hets (~25% of genes).
+            let alt_cnt = if !is_loh_arm {
+                if si == 1 { 40 } else { 20 }
+            } else if is_cds {
+                40
+            } else if si == 2 && gid_idx % 4 == 0 {
+                10 // sparse non-gnomAD 3'-UTR noise het!
+            } else {
+                continue;
+            };
+            for _ in 0..dp {
+                depth_store.add_csg_interval(gid_idx as u32, off as usize, (off as usize) + 1);
+            }
+            let mut obs = AlleleObs { ref_base: ref_b, ..Default::default() };
+            obs.alt_cnt[alt_code] = alt_cnt;
+            obs.alt_bq_sum[alt_code] = alt_cnt * 36;
+            obs.alt_end_dist_sum[alt_code] = alt_cnt * 30;
+            let mut st = UniqueStartTracker::default();
+            for h in 1..=6 { st.record(h); }
+            obs.alt_starts[alt_code] = st;
+            allele_obs.insert(pack_genomic_key(g.chrom_id, pos), obs);
+        }
+    }
+    std::fs::write(&gnomad_path, gnomad_txt).unwrap();
+    let gann_path = dir.path().join("exome.gann");
+    build_lann_from_files(
+        &gann_path,
+        &BuildDbConfig {
+            gnomad_path: Some(gnomad_path),
+            ..BuildDbConfig::default()
+        },
+    )
+    .unwrap();
+    let ann = MmapAnn::open(&gann_path).unwrap();
+    let binding = bind_lann_to_lidx(&ann, &idx).unwrap();
+
+    let prof = ProfileResult {
+        total_reads: 100_000,
+        mapped_reads: 95_000,
+        variant_pass_reads: 95_000,
+        paralog_filtered_reads: 0,
+        decoy_filtered_reads: 0,
+        xspecies_filtered_reads: 0,
+        overlapping_gene_tie_reads: 0,
+        resolved_strand_mode: StrandMode::ForwardFR,
+        mean_read_len: 100.0,
+        mean_frag_len: Some(200.0),
+        elapsed_secs: 0.1,
+        allele_obs,
+        indel_obs: Default::default(),
+        jnc_reach: Default::default(),
+        cis_alt_jnc: Default::default(),
+        cis_ref_jnc: Default::default(),
+        wasp_counts: Default::default(),
+        clip_clusters: Default::default(),
+        fp_counts: Vec::new(),
+        microbial: Default::default(),
+        fusions: Default::default(),
+        depths: depth_store.finalize_depths(),
+        vbem: langur_core::quant::VbemResult {
+            tx_counts: vec![100.0; idx.transcripts().len()],
+            tx_tpm: vec![25.0; idx.transcripts().len()],
+            gene_counts: vec![100.0; idx.genes().len()],
+            gene_tpm,
+            tx_eff_len: vec![600.0; idx.transcripts().len()],
+            num_components: 0,
+            total_iters: 0,
+        },
+    };
+    // Simulate aneuploid-inflated genome-wide ASE rho = 0.11 (like HCC827/H146)
+    let aneuploid_ase = AseResult {
+        null_alt_frac: 0.50,
+        estimated_rho: 0.11,
+        snps: Vec::new(),
+        genes: Vec::new(),
+    };
+    let cnv_cfg = CnvConfig {
+        min_seg_genes: 5,
+        min_seg_span_bp: 10_000,
+        ..CnvConfig::default()
+    };
+    let cnv = call_cnv_and_amplicons(
+        &idx,
+        &prof,
+        Some(&aneuploid_ase),
+        Some(&ann),
+        Some(&binding),
+        None,
+        &cnv_cfg,
+    );
+
+    let a1 = cnv.arms.iter().find(|a| a.arm == "1p").unwrap();
+    let a2 = cnv.arms.iter().find(|a| a.arm == "2p").unwrap();
+    let a3 = cnv.arms.iter().find(|a| a.arm == "3p").unwrap();
+    assert_eq!(a1.dominant_state, CnvState::Neutral, "diploid 1p must stay Neutral, got {:?}", a1.dominant_state);
+    assert_eq!(a2.dominant_state, CnvState::Neutral, "diploid 2p must stay Neutral, got {:?}", a2.dominant_state);
+    assert!(
+        a3.dominant_state.is_loh_state(),
+        "chr3p true cnLOH (0 CDS hets, 32 CDS HomAlts, 16 non-gnomAD 3'-UTR noise hets, ase_rho=0.11) must call LOH, got {:?} (het_ratio={:.4})",
+        a3.dominant_state,
+        a3.het_ratio
+    );
+    assert!(a3.het_ratio < 0.05, "symmetric common-domain het_ratio on chr3p must be ~0.0, got {:.4}", a3.het_ratio);
+}

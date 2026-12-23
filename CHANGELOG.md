@@ -4,6 +4,15 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-22
+
+### Fixed & Docs
+- **Symmetric exome-gnomAD LOH domain & diploid-arm `baf_rho` calibration (`cnv.rs`):**
+  - Stored `in_hom_domain = !has_gnomad_db || is_confirmed_common_snp` alongside each het SNP so `sample_het_ratio`, `arm_het_ratio`, `p_hom_non_loh`, and Viterbi LOH het-depletion evaluate on the exact same common-SNP domain as `HomAlt` (eliminating 3'-UTR asymmetry when using exome-only gnomAD DBs).
+  - Calibrated `baf_rho` directly from balanced diploid arms (`cnv_rho_est`, `>= 1` diploid arm, `>= 50` SNPs) rather than `ase.estimated_rho.max(cnv_rho_est)`, preventing tumor aneuploidy from widening BAF emissions or falsely triggering the FFPE dropout damper.
+  - Restored LongBench Arm-LOH F1 from `86.1%` → **`93.4%`** (`71/76` recall, `71/76` precision) while maintaining **`41/43` (`95.3%`) Neutral, `0/43` false LOH** on diploid `GM12878`, with permanent regression coverage in `phase6_accuracy_sprint.rs`.
+- **Benchmark & documentation refresh:** Refreshed `README.md` (`GM12878` 32.0M PE + 6 LongBench cancer lines, 386.5M PE) and `.agents/skills/loris/SKILL.md` to `v0.5.2`.
+
 ## [0.5.1] - 2026-12-22
 
 ### Improved & Docs

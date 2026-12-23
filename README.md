@@ -4,7 +4,7 @@
 
 **Single-pass, zero-BAM genomic profiling directly from bulk RNA-seq FASTQs.**
 
-Loris is written in safe Rust (`#![forbid(unsafe_code)]`, zero direct `memmap2`) on top of [Langur](https://github.com/rustgenomics/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/rustgenomics/genomics-rs). It replaces multi-tool `STAR` + `GATK` + `Arriba` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines with one streaming pass—profiling 32.0M `2×150 bp` PE `GM12878` pairs in **`35.47 s`** at `-t 12` (`1.79×` faster, `−116 MB` dirty RSS vs. pre-v0.3.0 baseline), ~14–18 s per 10M pairs jointly with Langur `quant` + `--xeno-filter` at `-t 16`, `~1.34–1.65 GB` dirty footprint (`2.9–3.5 GB` RSS incl. mmap), and **0 GB intermediate BAMs**—with direct stdin piping from `sracha`.
+Loris is written in safe Rust (`#![forbid(unsafe_code)]`, zero direct `memmap2`) on top of [Langur](https://github.com/rustgenomics/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/rustgenomics/genomics-rs). It replaces multi-tool `STAR` + `GATK` + `Arriba` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines with one streaming pass—profiling 32.0M `2×150 bp` PE `GM12878` pairs in **`41.60 s`** (`-t 16`, `44.87 s` at `-t 12`) with single-pass CSG-WASP + 8,000-SNP DepMap QC + `--xeno-filter`, ~54.5 s per 64M-pair cancer line (`5.45 min` across 386.5M PE LongBench pairs at `-t 16`), **`1.53 GiB`** dirty footprint (`3.23 GiB` RSS incl. mmap), and **0 GB intermediate BAMs**—with direct stdin piping from `sracha`.
 
 <br clear="right" />
 
@@ -51,26 +51,30 @@ Evaluated on Apple Silicon (`arm64`, 16 CPUs, 64 GB RAM, `-t 16`) against GIAB N
 
 | Caller | Mode | SNV Prec (Non-A>G/T>C) | SNV Rec | SNV F1 | Indel Prec | Indel Rec | Indel F1 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Loris `v0.3.0` + `.xeno`** | Germline-matched (`VAF >= 20%`) | **`95.90%`** (`97.15%`) | `96.31%` | **`96.10%`** | `86.92%` | `87.38%` | **`87.15%`** |
-| **Loris `v0.3.0` + `.xeno`** | Default somatic (`VAF >= 5%`) | `84.82%` (`88.09%`) | **`97.13%`** | `90.56%` | `75.33%` | `88.31%` | `81.31%` |
+| **Loris `v0.5.2` + `.xeno`** | Germline-matched (`VAF >= 20%`, `41.6 s`)¹ | **`95.82%`** (`95.72%`) | **`97.26%`** | **`96.53%`** | **`95.18%`** | `74.15%` | `83.36%` |
+| **Loris `v0.5.2` + `.xeno`** | Default somatic (`VAF >= 5%`, `41.6 s`)¹ | `92.38%` (`91.66%`) | **`97.70%`** | `94.97%` | `93.55%` | `74.87%` | `83.17%` |
 | **`STAR 2.7.11b + GATK HC`** | Diploid germline (`175.9 min`) | `88.45%` (`96.10%`) | `95.83%` | `91.99%` | `56.52%` | **`96.17%`** | `71.20%` |
-| **`STAR 2.7.11b + bcftools`** | Diploid germline (`45.2 min`) | `84.57%` (`96.11%`) | `97.36%` | `90.52%` | **`89.99%`** | `79.83%` | `84.61%` |
+| **`STAR 2.7.11b + bcftools`** | Diploid germline (`45.2 min`) | `84.57%` (`96.11%`) | `97.36%` | `90.52%` | `89.99%` | `79.83%` | **`84.61%`** |
 
-On `GM12878`, Loris calls `XX_Female`, `Novel_or_Unlisted` (`LOD = -45.16`), `Mycoplasma = Clean`, `EBV: 9,276 RPM` (`93.1%` breadth), diploid CNV `39/41` (`95.1%`) Neutral with `0/41` false LOH, and `0` false vector hits across 10M PE pairs, while `--xeno-filter` removes `123,001` index-hopped `Mus_musculus` pairs (`899` SNV FPs eliminated at `99.45%` FP purity).
+*¹Measured with the canonical 8,000-SNP `grch38_v045.gann` (`gnomad_indels = 0`, applying the strict `HOMOPOLYMER_INDEL` filter). With a gnomAD-indel-populated `.gann` (`815,650` `GnomadIndels`), Loris `v0.5.2` germline-matched (`VAF >= 20%`) reaches **`96.95%` SNV F1** (`95.67%` P / `98.27%` R) and **`87.29%` Indel F1** (`83.60%` P / `91.31%` R).*
+
+On `GM12878`, Loris `v0.5.2` calls `XX_Female`, **`Confirmed_Match: GM12878`** (`LOD = 270.09`, `97.02%` concordance across `738` sites), `Mycoplasma = Clean` (`3.19 RPM`, below genome-breadth guard), `EBV: 9,320 RPM` (`93.1%` breadth), diploid CNV **`41/43` (`95.3%`) Neutral with `0/43` false LOH**, and `0` vector hits, while `--xeno-filter` removes `121,124` index-hopped `Mus_musculus` pairs (`4,481 RPM`).
 
 ### 2. Six LongBench Human Cancer Cell Lines (`386.5M` PE Pairs)
 
 Measured at `-t 16` across `HCC827`, `H1975`, `H2228`, `H146`, `H69`, and `SHP77` against DepMap 24Q4 DNA somatic mutation, fusion, and copy-number/LOH truth (`samtools mpileup` denominator):
 
-| Task / Metric | **Loris (single-pass, zero-BAM)** | Multi-tool BAM Competitors |
+| Task / Metric | **Loris `v0.5.2` (single-pass, zero-BAM)** | Multi-tool BAM Competitors |
 | :--- | :--- | :--- |
-| **Total wall-clock (all 6 lines, all modules)** | **`5.9 min`** (`~58.7 s`/line, `v0.2.3`; `1.79×` faster GM12878 in `v0.3.0`) | `56.4 min` (`STAR`) / `66.2 min` (`STAR+Arriba`) / `359 min` (`STAR+GATK`) |
-| **Peak RAM / Intermediate BAM disk** | **`1.62 GB` dirty (`4.22 GB` RSS incl. mmap) / `0.0 GB` BAMs** | `38–59 GB` RSS / `92.6 GB` BAMs |
-| **Callable DNA somatic SNV recall (`DP >= 10`, `n=660`)** | **`96.1%`** (`634/660`, `223.2k` SNVs, `Ti/Tv 2.28`, `33.1%` A>G+T>C) | `STAR+GATK`: `90.5%` (`p = 3.76e-5`, `546.6k` SNVs) · `STAR+bcftools`: `81.4%` (`1.61M` SNVs) |
-| **DepMap strong fusions (`J+S >= 20`, `n=34`)** | **`26/34` (`76.5%`)**, `213` PASS total (`EML4::ALK` High In_Frame, `0` blacklist) | `STAR+Arriba v2.4.0`: `25/34` (`73.5%`, `p = 1.0`), `744` PASS (`3.49×` burden, 55 MB blacklist) |
-| **ASE vs. two-pass `STAR-WASP + ASEReadCounter`** | **`Pearson r = 0.9667`, `MAE = 0.0226`** (`28,786` hets, 0 extra passes) | `78.2 min` + `25.9 GB` extra WASP BAMs (3 lines) |
-| **Arm-level CNV / LOH (5 lines, 195 arms, tumor-only)** | **`60.5%` 3-state CNV acc** · **`94.1%` Arm-LOH F1** (`94.7%` rec, `93.5%` prec) | `RNAseqCNV v1.2.2`: `59.5%` 3-state CNV acc (no LOH table) |
-| **Biosample QC & Contamination Screen** | **`6/6` DepMap matches (`LOD 66.7–75.9`)**, `0/6` false mixtures or microbial FPs | `Somalier v0.3.7`: `3.7–9.5%` false `CHARR` contam on clean RNA-seq |
+| **Total wall-clock (all 6 lines, all modules)** | **`5.45 min`** profile (`5.72 min` real, **`54.5 s`/line**) | `56.4 min` (`STAR`) / `66.2 min` (`STAR+Arriba`) / `359 min` (`STAR+GATK`) |
+| **Peak RAM / Intermediate BAM disk** | **`1.53 GiB` dirty (`3.23 GiB` RSS incl. mmap) / `0.0 GB` BAMs** | `38–59 GB` RSS / `92.6 GB` BAMs |
+| **Callable DNA somatic SNV recall (`DP >= 10`, `n=660`)** | **`94.7%`** (`625/660`, `220.2k` SNVs, `Ti/Tv 2.28`, `32.7%` A>G+T>C) | `STAR+GATK`: `90.5%` (`p = 1.29e-3`, `546.6k` SNVs) · `STAR+bcftools`: `81.4%` (`1.61M` SNVs) |
+| **DepMap strong fusions (`J+S >= 20`, `n=34`)** | **`26/34` (`76.5%`, `26/26` H+M)**, `148` H+M / `307` PASS (`EML4::ALK` High In_Frame `18s/8p`, `441` paralogs filtered, `0` blacklist) | `STAR+Arriba v2.4.0`: `25/34` (`73.5%`, `p = 1.0`), `744` PASS (`2.42×` burden, 55 MB blacklist) |
+| **ASE vs. two-pass `STAR-WASP + ASEReadCounter`** | **`Pearson r = 0.9770`, `MAE = 0.0152`** (`25,625` hets, 0 extra passes) | `78.2 min` + `25.9 GB` extra WASP BAMs (3 lines) |
+| **Arm-level CNV / LOH (5 lines, 195 arms, tumor-only)** | **`57.4%` 3-state CNV acc** · **`93.4%` Arm-LOH F1** (`93.4%` rec, `93.4%` prec)² | `RNAseqCNV v1.2.2`: `59.5%` 3-state CNV acc (no LOH table) |
+| **Biosample QC & Contamination Screen** | **`6/6` DepMap matches (`LOD 365.2–461.5`)**, `Contam_Alpha = 0.0000`, `0/6` false mixtures/myco/vectors | `Somalier v0.3.7`: `3.7–9.5%` false `CHARR` contam on clean RNA-seq |
+
+*²Includes the symmetric `Het`/`HomAlt` common-SNP domain + diploid-arm `baf_rho` calibration fix in `cnv.rs`.*
 
 ---
 

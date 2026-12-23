@@ -531,8 +531,11 @@ struct GeneObs {
     /// Expression log2R for focal amplicon detection (also captures de-novo oncogene
     /// amplification where `ref_tpm < min_tpm` in normal tissue but `tpm >= 15.0` in tumor, e.g. `MYCN`).
     amp_log2r: Option<f64>,
-    /// Unmasked biallelic het SNPs `(alt_count, total_dp)` inside this gene.
-    het_snps: Vec<(u32, u32)>,
+    /// Unmasked biallelic het SNPs `(alt_count, total_dp, in_hom_domain)` inside this gene.
+    /// `in_hom_domain` is `true` iff this SNP satisfies the same population-DB gate as `hom_alt_snps`
+    /// (`!has_gnomad_db || is_confirmed_common_snp`), keeping `Het / (Het + HomAlt)` LOH ratios
+    /// mathematically symmetric even when `.gann` carries exome-only gnomAD SNPs (excluding 3'-UTRs).
+    het_snps: Vec<(u32, u32, bool)>,
     /// Count of high-confidence `HomAlt` SNPs (`VAF > 0.96`, `DP >= 20`, `unique_starts >= 3`) inside this gene.
     hom_alt_snps: usize,
     is_masked_cluster: bool,
@@ -751,7 +754,7 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
     // Filter out clustered repeat/hyper-editing artifacts and ADAR1 A>G/T>C editing clusters.
     let (clustered_35bp, adar_150bp) = find_clustered_and_editing_keys(idx, profile);
     let has_gnomad_db = ann.is_some_and(|a| !a.gnomad_snps().is_empty());
-    let mut total_het_snps = 0usize;
+    let mut total_common_het_snps = 0usize;
     let mut total_hom_alt_snps = 0usize;
     let mut baf_site_dps: Vec<u32> = Vec::new();
 
@@ -838,15 +841,18 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         let vaf = (best_cnt as f64) / (biallelic_dp as f64);
         let total_vaf = (best_cnt as f64) / (dp as f64);
 
+        let in_hom_domain = !has_gnomad_db || is_confirmed_common_snp;
         let is_het = if is_confirmed_common_snp {
             ref_cnt >= 2 && (0.03..=0.97).contains(&vaf)
         } else {
             ref_cnt >= 4 && best_cnt >= 4 && (0.09..=0.91).contains(&vaf)
         };
         if is_het {
-            gene_obs[gi].het_snps.push((best_cnt, biallelic_dp));
+            gene_obs[gi].het_snps.push((best_cnt, biallelic_dp, in_hom_domain));
             if !gene_obs[gi].is_chrx {
-                total_het_snps += 1;
+                if in_hom_domain {
+                    total_common_het_snps += 1;
+                }
                 baf_site_dps.push(biallelic_dp);
             }
         } else if total_vaf >= 0.96
@@ -854,7 +860,7 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
             && tot_alt.saturating_sub(best_cnt) <= 1
             && dp >= 20
             && obs.best_uniq_starts >= 3
-            && (!has_gnomad_db || is_confirmed_common_snp)
+            && in_hom_domain
         {
             gene_obs[gi].hom_alt_snps += 1;
             if !gene_obs[gi].is_chrx {
@@ -874,8 +880,8 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
     // Extract calibrated `(p0, rho)` from ASE (or sane defaults)
     let baf_null_p0 = ase.map(|a| a.null_alt_frac).unwrap_or(0.495).clamp(0.45, 0.55);
     let mut baf_rho = ase.map(|a| a.estimated_rho).unwrap_or(0.025).clamp(0.010, 0.15);
-    let sample_het_ratio = if total_het_snps + total_hom_alt_snps > 0 {
-        (total_het_snps as f64) / ((total_het_snps + total_hom_alt_snps) as f64)
+    let sample_het_ratio = if total_common_het_snps + total_hom_alt_snps > 0 {
+        (total_common_het_snps as f64) / ((total_common_het_snps + total_hom_alt_snps) as f64)
     } else {
         0.5
     };
@@ -930,15 +936,19 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
             continue;
         }
         let mut devs: Vec<f64> = Vec::new();
+        let mut arm_common_het = 0usize;
         let mut arm_hom_alt = 0usize;
         for &gi in idxs {
-            for &(k, n) in &gene_obs[gi].het_snps {
+            for &(k, n, in_hom_dom) in &gene_obs[gi].het_snps {
                 devs.push(((k as f64) / (n as f64) - baf_null_p0).abs());
+                if in_hom_dom {
+                    arm_common_het += 1;
+                }
             }
             arm_hom_alt += gene_obs[gi].hom_alt_snps;
         }
-        let arm_het_ratio = if devs.len() + arm_hom_alt > 0 {
-            (devs.len() as f64) / ((devs.len() + arm_hom_alt) as f64)
+        let arm_het_ratio = if arm_common_het + arm_hom_alt > 0 {
+            (arm_common_het as f64) / ((arm_common_het + arm_hom_alt) as f64)
         } else {
             0.0
         };
@@ -949,7 +959,7 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
                 key: key.clone(),
                 med_dev,
                 non_loh,
-                n_het: devs.len(),
+                n_het: arm_common_het,
                 n_hom: arm_hom_alt,
             });
         }
@@ -965,11 +975,16 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         .map(|a| a.key.clone())
         .collect();
 
-    // Empirical Method-of-Moments Beta-Binomial overdispersion (`cnv_rho_est`) on diploid-like
-    // arms. Prevents ASE's tighter WASP-filtered `estimated_rho` from letting the wider 2-component
-    // `Gain_2_1` mixture absorb normal unimodal diploid BAF variance across unstranded/LCL samples.
+    // Empirical Method-of-Moments Beta-Binomial overdispersion (`cnv_rho_est`) measured STRICTLY on
+    // balanced diploid-like arms (`diploid_anchor_keys`, `>= 1` arm, `>= 50` SNPs).
+    // Using diploid-arm `cnv_rho_est` directly (rather than `ase.estimated_rho.max(cnv_rho_est)`)
+    // prevents widespread tumor aneuploidy (`2:1`/`3:1` arms inflating genome-wide `ase.estimated_rho`
+    // to 0.08–0.12) from widening CNV Beta-Binomial emissions or falsely triggering the FFPE dropout
+    // damper on clean high-depth cancer libraries, while still measuring true technical overdispersion
+    // on diploid normals and degraded FFPE libraries.
     let min_diploid_arms_for_cal = if arm_groups.len() >= 6 { 3 } else { 1 };
-    if diploid_anchor_keys.len() >= 3 {
+    let mut calibrated_diploid_rho = false;
+    if !diploid_anchor_keys.is_empty() {
         let p0_var = baf_null_p0 * (1.0 - baf_null_p0);
         let mut mom_num = 0.0f64;
         let mut mom_den = 0.0f64;
@@ -977,7 +992,7 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         for key in &diploid_anchor_keys {
             if let Some(idxs) = arm_groups.get(key) {
                 for &gi in idxs {
-                    for &(k, n) in &gene_obs[gi].het_snps {
+                    for &(k, n, _) in &gene_obs[gi].het_snps {
                         if n < 10 {
                             continue;
                         }
@@ -996,9 +1011,15 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
             }
         }
         if n_cal_snps >= 50 && mom_den > 0.0 {
-            let cnv_rho_est = (mom_num / mom_den).clamp(0.0, 0.15);
-            baf_rho = baf_rho.max(cnv_rho_est).clamp(0.010, 0.15);
+            let cnv_rho_est = (mom_num / mom_den).clamp(0.015, 0.15);
+            baf_rho = cnv_rho_est;
+            calibrated_diploid_rho = true;
         }
+    }
+    if !calibrated_diploid_rho && med_baf_dp >= 25 {
+        // Heavily aneuploid high-depth sample with <50 diploid anchor SNPs: prevent genome-wide
+        // aneuploidy in `ase.estimated_rho` from masquerading as FFPE technical dropout.
+        baf_rho = baf_rho.min(0.045);
     }
 
     let mut anchor_expr_vals: Vec<f64> = Vec::new();
@@ -1171,32 +1192,39 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
             if !is_chrx_arm && !g.het_snps.is_empty() {
                 let n_het = g.het_snps.len() as f64;
                 let w = (cfg.max_snps_per_gene / n_het).min(1.0);
-                for &(k, n) in &g.het_snps {
+                for &(k, n, _) in &g.het_snps {
                     for (si, &st) in CnvState::ALL.iter().enumerate() {
                         emit[t][si] += w * baf_snp_loglik(k, n, st, baf_null_p0, baf_rho);
                     }
                 }
             }
 
-            // Depth- and dropout-calibrated clonal LOH het-depletion term (autosomes only)
+            // Depth- and dropout-calibrated clonal LOH het-depletion term (autosomes only),
+            // evaluated symmetrically on `in_hom_domain` SNPs (`!has_gnomad_db || is_confirmed_common_snp`)
+            // so exome-only gnomAD DBs never bias Het vs HomAlt ratios via 3'-UTR het asymmetry.
             if !is_chrx_arm && use_hom_alt_loh_term && (g.hom_alt_snps > 0 || !g.het_snps.is_empty())
             {
                 let n_hom = (g.hom_alt_snps as f64).min(cfg.max_snps_per_gene);
-                let n_het_cap = (g.het_snps.len() as f64).min(cfg.max_snps_per_gene);
-                // Only penalize `is_loh_state` for balanced het presence; shifted het SNPs already score well on BB.
+                let n_common_het = g.het_snps.iter().filter(|&&(_, _, in_dom)| in_dom).count() as f64;
+                let n_het_cap = n_common_het.min(cfg.max_snps_per_gene);
+                // Only penalize `is_loh_state` for balanced het presence in the same SNP domain; shifted het SNPs already score well on BB.
                 let n_bal_het = g
                     .het_snps
                     .iter()
-                    .filter(|&&(k, n)| ((k as f64) / (n as f64) - baf_null_p0).abs() <= 0.15)
+                    .filter(|&&(k, n, in_dom)| {
+                        in_dom && ((k as f64) / (n as f64) - baf_null_p0).abs() <= 0.15
+                    })
                     .count() as f64;
                 let n_bal_cap = n_bal_het.min(n_het_cap);
-                for (si, &st) in CnvState::ALL.iter().enumerate() {
-                    if st.is_loh_state() {
-                        emit[t][si] += hom_alt_dropout_w
-                            * (n_hom * hom_alt_loh_ll + n_bal_cap * het_present_loh_pen);
-                    } else {
-                        emit[t][si] += hom_alt_dropout_w
-                            * (n_hom * hom_alt_non_loh_ll + n_bal_cap * het_present_non_loh_ll);
+                if n_hom > 0.0 || n_bal_cap > 0.0 {
+                    for (si, &st) in CnvState::ALL.iter().enumerate() {
+                        if st.is_loh_state() {
+                            emit[t][si] += hom_alt_dropout_w
+                                * (n_hom * hom_alt_loh_ll + n_bal_cap * het_present_loh_pen);
+                        } else {
+                            emit[t][si] += hom_alt_dropout_w
+                                * (n_hom * hom_alt_non_loh_ll + n_bal_cap * het_present_non_loh_ll);
+                        }
                     }
                 }
             }
@@ -1301,7 +1329,7 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
                 if g.has_expr {
                     lrs.push(g.log2r);
                 }
-                for &(k, n) in &g.het_snps {
+                for &(k, n, _) in &g.het_snps {
                     baf_devs.push(((k as f64) / (n as f64) - baf_null_p0).abs());
                 }
                 n_hom += g.hom_alt_snps;
@@ -1335,19 +1363,23 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
             .unwrap_or((CnvState::Neutral as usize, &0));
         let mut arm_lrs: Vec<f64> = Vec::new();
         let mut arm_devs: Vec<f64> = Vec::new();
+        let mut arm_common_het = 0usize;
         let mut arm_hom = 0usize;
         for &gi in &active {
             let g = &gene_obs[gi];
             if g.has_expr {
                 arm_lrs.push(g.log2r);
             }
-            for &(k, n) in &g.het_snps {
+            for &(k, n, in_dom) in &g.het_snps {
                 arm_devs.push(((k as f64) / (n as f64) - baf_null_p0).abs());
+                if in_dom {
+                    arm_common_het += 1;
+                }
             }
             arm_hom += g.hom_alt_snps;
         }
-        let arm_het_ratio = if arm_devs.len() + arm_hom > 0 {
-            (arm_devs.len() as f64) / ((arm_devs.len() + arm_hom) as f64)
+        let arm_het_ratio = if arm_common_het + arm_hom > 0 {
+            (arm_common_het as f64) / ((arm_common_het + arm_hom) as f64)
         } else {
             f64::NAN
         };
@@ -1567,7 +1599,7 @@ fn detect_arm_focal_amplicons(
                 lead_gi = gi;
             }
             lrs.push(lr);
-            for &(k, n) in &g.het_snps {
+            for &(k, n, _) in &g.het_snps {
                 baf_devs.push(((k as f64) / (n as f64) - baf_null_p0).abs());
             }
             names.push(g.gene_name.clone());
