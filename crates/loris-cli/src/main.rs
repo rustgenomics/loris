@@ -334,8 +334,13 @@ enum Commands {
         /// gene/isoform TPM, junctions, and library QC (`.psi.gz`, `.apa.gz`, `.gene.tpm.gz`,
         /// `.isoform.tpm.gz`, `.jnc.gz`, `.map.gz`) with 5'-hexamer + GC bias correction ON by
         /// default in the exact same single alignment pass (matching standalone `langur quant`).
+        /// Skips writing duplicate `<out>.gene.tpm.tsv.gz` (Langur emits `<q_prefix>.gene.tpm.gz`).
         #[arg(long = "emit-langur-quant")]
         emit_langur_quant: Option<PathBuf>,
+        /// Skip writing `<out>.variants.vcf.gz` (retains `<out>.variants.tsv.gz`; avoids double
+        /// serialization and BGZF compression on large cohorts).
+        #[arg(long = "no-vcf", default_value_t = false)]
+        no_vcf: bool,
         /// Optional external 3'-UTR PAS BED/TSV file (e.g., PolyASite 2.0) overriding the default
         /// GTF-derived `.lidx` PAS sites for Langur APA quantification (requires `--emit-langur-quant`).
         #[arg(long = "apa-bed", alias = "pas", conflicts_with = "no_apa")]
@@ -750,6 +755,7 @@ fn run_non_orf_tail_outputs(
     pending: Option<&PendingPostPass>,
     var_cfg: &VariantCallConfig,
     builtin_qc: BuiltinQcMode,
+    write_gene_tpm: bool,
     split_parallel: bool,
 ) -> Result<NonOrfTailSummary> {
     let use_builtin = ann.is_none() && builtin_qc == BuiltinQcMode::AutoBuiltin;
@@ -835,6 +841,9 @@ fn run_non_orf_tail_outputs(
     };
 
     let run_tpm = || -> Result<()> {
+        if !write_gene_tpm {
+            return Ok(());
+        }
         let tpm_path = PathBuf::from(format!("{}.gene.tpm.tsv.gz", out_prefix.display()));
         write_gene_tpm_tsv_gz(&tpm_path, idx, profile)
     };
@@ -1105,6 +1114,7 @@ fn stage_non_orf_profile_outputs(
                     var_cfg,
                     BuiltinQcMode::Disabled,
                     true,
+                    true,
                 )
             },
         )
@@ -1129,6 +1139,7 @@ fn stage_non_orf_profile_outputs(
             pending.as_ref(),
             var_cfg,
             BuiltinQcMode::Disabled,
+            true,
             false,
         );
         ((sf, sv), tr)
@@ -1157,6 +1168,7 @@ fn finish_orf_profile_outputs(
     idx: &MmapIndex,
     orf: Option<&OrfAnnotator>,
     staged: StagedProfileOutputs,
+    write_vcf: bool,
 ) -> Result<(CohortSampleSummary, String)> {
     let StagedProfileOutputs {
         metrics,
@@ -1201,7 +1213,13 @@ fn finish_orf_profile_outputs(
         || {
             rayon::join(
                 || write_variants_tsv_gz(&tsv_path, &calls),
-                || write_variants_vcf_gz(&vcf_path, sample_name, idx, &calls),
+                || {
+                    if write_vcf {
+                        write_variants_vcf_gz(&vcf_path, sample_name, idx, &calls)
+                    } else {
+                        Ok(())
+                    }
+                },
             )
         },
         || -> Result<(usize, String)> {
@@ -1480,7 +1498,7 @@ fn write_profile_outputs(
         var_cfg,
         false,
     )?;
-    finish_orf_profile_outputs(out_prefix, sample_name_override, idx, orf, staged)
+    finish_orf_profile_outputs(out_prefix, sample_name_override, idx, orf, staged, true)
 }
 
 fn write_cohort_summary_tsv(path: &Path, summaries: &[CohortSampleSummary]) -> Result<()> {
@@ -1553,6 +1571,16 @@ fn read_gene_tpm_file(path: &Path) -> Result<Vec<(String, String, f64)>> {
         Box::new(BufReader::new(f))
     };
 
+    #[derive(Copy, Clone)]
+    enum TpmSchema {
+        Unknown,
+        /// Loris 6-column `.gene.tpm.tsv.gz`: `Gene_ID  Gene_Name  Chrom  Strand  Est_Count  TPM`
+        Loris6Col,
+        /// Langur `.gene.tpm.gz`: `Gene  TpM  [Read_Counts]`
+        Langur,
+    }
+
+    let mut schema = TpmSchema::Unknown;
     let mut out = Vec::new();
     let mut line = String::new();
     loop {
@@ -1561,22 +1589,44 @@ fn read_gene_tpm_file(path: &Path) -> Result<Vec<(String, String, f64)>> {
             break;
         }
         let s = line.trim();
-        if s.is_empty() || s.starts_with("Gene_ID\t") {
+        if s.is_empty() {
             continue;
         }
-        let mut it = s.split('\t');
-        let (Some(gid), Some(gname), Some(_chrom), Some(_strand), Some(_cnt), Some(tpm_s)) = (
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-        ) else {
+        if s.starts_with("Gene_ID\t") {
+            schema = TpmSchema::Loris6Col;
             continue;
-        };
-        if let Ok(tpm) = tpm_s.parse::<f64>() {
-            out.push((gid.to_owned(), gname.to_owned(), tpm));
+        }
+        if s.starts_with("Gene\t") {
+            schema = TpmSchema::Langur;
+            continue;
+        }
+        let cols: Vec<&str> = s.split('\t').collect();
+        match schema {
+            TpmSchema::Loris6Col => {
+                if cols.len() >= 6 {
+                    if let Ok(tpm) = cols[5].parse::<f64>() {
+                        out.push((cols[0].to_owned(), cols[1].to_owned(), tpm));
+                    }
+                }
+            }
+            TpmSchema::Langur => {
+                if cols.len() >= 2 {
+                    if let Ok(tpm) = cols[1].parse::<f64>() {
+                        out.push((cols[0].to_owned(), cols[0].to_owned(), tpm));
+                    }
+                }
+            }
+            TpmSchema::Unknown => {
+                if cols.len() >= 6 {
+                    if let Ok(tpm) = cols[5].parse::<f64>() {
+                        out.push((cols[0].to_owned(), cols[1].to_owned(), tpm));
+                    }
+                } else if cols.len() >= 2 {
+                    if let Ok(tpm) = cols[1].parse::<f64>() {
+                        out.push((cols[0].to_owned(), cols[0].to_owned(), tpm));
+                    }
+                }
+            }
         }
     }
     Ok(out)
@@ -1866,6 +1916,7 @@ fn run(cli: Cli) -> Result<()> {
             filter_xspecies,
             xeno_filter,
             emit_langur_quant,
+            no_vcf,
             apa_bed,
             no_apa,
             no_biascorrect,
@@ -2009,6 +2060,8 @@ fn run(cli: Cli) -> Result<()> {
             };
             cfg.align.strand_mode = strand_mode;
 
+            let write_gene_tpm = emit_langur_quant.is_none();
+            let write_vcf = !no_vcf;
             let joint_quant = emit_langur_quant.map(|q_prefix| {
                 let mut qcfg = QuantConfig {
                     r1: r1.clone(),
@@ -2144,6 +2197,7 @@ fn run(cli: Cli) -> Result<()> {
                                 Some(&pending_vbem),
                                 var_cfg_ref,
                                 builtin_qc,
+                                write_gene_tpm,
                                 split_tail,
                             );
                             drop_profile_parallel(profile);
@@ -2177,6 +2231,7 @@ fn run(cli: Cli) -> Result<()> {
                         Some(&pending_vbem),
                         &var_cfg,
                         builtin_qc,
+                        write_gene_tpm,
                         false,
                     );
                     drop_profile_parallel(profile);
@@ -2205,6 +2260,7 @@ fn run(cli: Cli) -> Result<()> {
                     Some(&pending_vbem),
                     &var_cfg,
                     builtin_qc,
+                    write_gene_tpm,
                     split_tail,
                 );
                 drop_profile_parallel(profile);
@@ -2222,6 +2278,7 @@ fn run(cli: Cli) -> Result<()> {
                 &idx,
                 orf_opt.as_ref(),
                 staged,
+                write_vcf,
             )?;
             drop(orf_opt);
             eprintln!(
@@ -2527,14 +2584,25 @@ fn run(cli: Cli) -> Result<()> {
                 let stats = run_cohort_qc(&inputs, &out, &cohort_cfg)?;
 
                 // Optional Loris RNA-seq value-add: emit `<out>.cohort_median_baseline.tsv` when
-                // >= 3 RNA-seq `.gene.tpm.tsv.gz` tables are discovered alongside inputs.
+                // >= 3 RNA-seq `.gene.tpm.tsv.gz` (or Langur `.gene.tpm.gz`) tables are discovered
+                // alongside inputs.
                 let discovered = discover_cohort_samples(&inputs)?;
                 let mut gene_index: FxHashMap<String, usize> = FxHashMap::default();
                 let mut gene_tpms: Vec<(String, String, Vec<f64>)> = Vec::new();
                 let mut tpm_samples_loaded = 0usize;
                 for sample in &discovered {
-                    let tpm_path = PathBuf::from(format!("{}.gene.tpm.tsv.gz", sample.prefix.display()));
-                    if tpm_path.exists() {
+                    let loris_tpm =
+                        PathBuf::from(format!("{}.gene.tpm.tsv.gz", sample.prefix.display()));
+                    let langur_tpm =
+                        PathBuf::from(format!("{}.gene.tpm.gz", sample.prefix.display()));
+                    let tpm_path = if loris_tpm.exists() {
+                        Some(loris_tpm)
+                    } else if langur_tpm.exists() {
+                        Some(langur_tpm)
+                    } else {
+                        None
+                    };
+                    if let Some(tpm_path) = tpm_path {
                         let rows = read_gene_tpm_file(&tpm_path)?;
                         for (gid, gname, tpm) in rows {
                             if let Some(&slot) = gene_index.get(&gid) {

@@ -4,6 +4,15 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] - 2026-12-27
+
+### Added & Improved
+- **Joint `--emit-langur-quant` TPM output deduplication & `cohort-qc` fallback (`loris-cli`):**
+  - Skips writing duplicate `<out>.gene.tpm.tsv.gz` when `--emit-langur-quant` is passed (Langur already writes bias-corrected `<prefix>.gene.tpm.gz`), while keeping internal in-memory VBEM (`pending_vbem.solve_vbem`), CNV/focal amplicons, Sex QC, Peak #2 memory separation, and standalone `langur quant` SHA-256 parity 100% unchanged.
+  - Upgraded `loris cohort-qc` baseline discovery and `read_gene_tpm_file` to fall back cleanly to Langur's `<prefix>.gene.tpm.gz` (`Gene\tTpM\t[Read_Counts]`) whenever `<prefix>.gene.tpm.tsv.gz` is absent when building `<out>.cohort_median_baseline.tsv`.
+- **Opt-in `--no-vcf` flag on `loris profile` (default `false`):**
+  - Skips writing `<out>.variants.vcf.gz` while preserving `<out>.variants.tsv.gz` identically, avoiding redundant VCF serialization and BGZF compression in large-cohort TSV pipelines (100% backward-compatible default).
+
 ## [0.5.2] - 2026-12-22
 
 ### Fixed & Docs

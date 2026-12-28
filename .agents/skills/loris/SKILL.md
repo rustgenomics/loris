@@ -19,7 +19,7 @@ description: >-
 
 # Loris Zero-BAM RNA-seq Genomic Profiling Workflow
 
-**Loris** (`v0.5.2`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/rustgenomics/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/rustgenomics/genomics-rs) (`genomics-qc 0.4.5`). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling (including heterozygous `25–100%` VAF `±20 bp` splice-flank mutations with protected canonical `±1–2 bp` GT/AG drivers, left-normalized `24–180 bp` long ITDs, and gap-margin-trimmed CIGAR-`M` cis-indel pileup), zero-BAM gene fusions (with two-layer sequence-homology paralog filtering), WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC (plus instant zero-index `loris qc`), optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and symmetric Case-vs-Control `compare` across 9 subcommands:
+**Loris** (`v0.5.3`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/rustgenomics/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/rustgenomics/genomics-rs) (`genomics-qc 0.4.5`). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling (including heterozygous `25–100%` VAF `±20 bp` splice-flank mutations with protected canonical `±1–2 bp` GT/AG drivers, left-normalized `24–180 bp` long ITDs, and gap-margin-trimmed CIGAR-`M` cis-indel pileup), zero-BAM gene fusions (with two-layer sequence-homology paralog filtering), WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC (plus instant zero-index `loris qc`), optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and symmetric Case-vs-Control `compare` across 9 subcommands:
 
 `index` · `inspect-index` · `build-db` · `inspect-db` · `build-xeno` · `profile` · `qc` · `cohort-qc` · `compare`
 
@@ -153,8 +153,8 @@ loris profile -t 16 \
         --gtf gencode.v50.basic.annotation.gtf --interleaved -1 - --sample-name RUN \
         -o results/RUN --emit-langur-quant results/RUN_langur
   ```
-- **Joint Langur defaults & double-QC guarantee:** `--emit-langur-quant` enables GTF-derived `.lidx` 3'-UTR APA (override with `--apa-bed`/`--pas`, disable with `--no-apa`) and 5'-hexamer + GC bias correction (disable with `--no-biascorrect`) by default, matching standalone `langur quant`. It uses `langur-core`'s low-level `QuantShard` hooks (`enable_builtin_qc == false`), so forensic QC runs strictly once inside Loris.
-- **Key flags & defaults:** `--stranded auto` (`auto|fr|rf|unstranded`), `--min-bq 20`, `--min-dp 10`, `--min-alt 3`, `--min-vaf 0.05` (guarded `LOW_VAF_NMD_RESCUE` reaches `0.03`), `--germline-gnomad-af 0.001`, `--paralog-margin 6`, `--decoy-margin 6`, `--umi-mode none`, `--force-db` (warn instead of abort on REF mismatch), `--gibbs-samples 100`, `--discover-min-reads 3`.
+- **Joint Langur defaults, output hygiene & double-QC guarantee:** `--emit-langur-quant` enables GTF-derived `.lidx` 3'-UTR APA (override with `--apa-bed`/`--pas`, disable with `--no-apa`) and 5'-hexamer + GC bias correction (disable with `--no-biascorrect`) by default, matching standalone `langur quant`. It uses `langur-core`'s low-level `QuantShard` hooks (`enable_builtin_qc == false`), so forensic QC runs strictly once inside Loris, and automatically skips writing duplicate `<out>.gene.tpm.tsv.gz` (keeping internal VBEM intact in memory for CNV/Sex QC while letting Langur write bias-corrected `<prefix>.gene.tpm.gz`).
+- **Key flags & defaults:** `--stranded auto` (`auto|fr|rf|unstranded`), `--min-bq 20`, `--min-dp 10`, `--min-alt 3`, `--min-vaf 0.05` (guarded `LOW_VAF_NMD_RESCUE` reaches `0.03`), `--germline-gnomad-af 0.001`, `--paralog-margin 6`, `--decoy-margin 6`, `--umi-mode none`, `--no-vcf` (skip `.variants.vcf.gz`, keeping `.variants.tsv.gz`), `--force-db` (warn instead of abort on REF mismatch), `--gibbs-samples 100`, `--discover-min-reads 3`.
 
 ---
 
@@ -189,7 +189,7 @@ loris cohort-qc \
   --min-shared-sites 15
 ```
 
-Emits deterministic `<out>.cohort_qc.tsv`, `<out>.cohort_kinship.tsv`, `<out>.cohort_swaps.tsv`, plus `<out>.cohort_median_baseline.tsv` automatically whenever `>= 3` Loris `.gene.tpm.tsv.gz` tables are discovered.
+Emits deterministic `<out>.cohort_qc.tsv`, `<out>.cohort_kinship.tsv`, `<out>.cohort_swaps.tsv`, plus `<out>.cohort_median_baseline.tsv` automatically whenever `>= 3` Loris `.gene.tpm.tsv.gz` (or fallback Langur `.gene.tpm.gz`) tables are discovered.
 
 ### Single-Process Batch Profiling (`-s` + `-x`)
 
@@ -234,12 +234,12 @@ Verifies same-donor identity (`Same_Donor_Confirmed`, `Same_Donor_Subline`, `Sam
 | :--- | :--- |
 | `<prefix>.qc.tsv` | **Deterministic 2-line horizontal TSV** (no wall-clock `Elapsed_Secs`); 10 suite-wide leading columns: `Sample`, `Total_Fragments`, `Mapped_Pct`, `Duplicate_Pct` (`NA` for RNA-seq), `Inferred_Sex`, `Contam_Alpha`, `Contam_Status`, `FP_Status`, `FP_TopMatch`, `Mycoplasma_Status`, followed by RNA-seq metrics (`Variant_Pass_Pct`, `Strand`, `PASS_SNVs`, `PASS_Indels`, `PASS_Fusions`, `ASE_Sig_Genes`, `Sig_ASTS`, `CNV_Altered_Arms`, `CNV_Focal_Amplicons`, `ChrY_TPM_Sum`, `XIST_TPM`, `ChrX_Het_Rate`, `FP_Sites_Covered`, `FP_Top_LOD`, `FP_Mixture`, `Mycoplasma_RPM`, `Viral_Hits`, `Cross_Species_Hits`, `Vector_Hits`). |
 | `<prefix>.fp_sites.tsv.gz` | SAMv1 BGZF (`28`-byte EOF marker), bare canonical chroms (`1`, `X`): `Chrom`, `Pos`, `GT` (`0`/`1`/`2`), `VAF`, `DP`. |
-| `<prefix>.variants.{tsv,vcf}.gz` | BGZF TSV & VCF 4.2 (`0` `bcftools` warnings): `QUAL` (Beta-Binomial Phred), `FILTER`, `DP`/`ALT`/`VAF`, `gnomAD_AF`, `Hotspot`, `Gene`, `HGVSp`, `Consequence`, `NMD_Status` / `NMD_Escape`. |
+| `<prefix>.variants.{tsv,vcf}.gz` | BGZF TSV & VCF 4.2 (`0` `bcftools` warnings; `.vcf.gz` omitted with `--no-vcf`): `QUAL` (Beta-Binomial Phred), `FILTER`, `DP`/`ALT`/`VAF`, `gnomAD_AF`, `Hotspot`, `Gene`, `HGVSp`, `Consequence`, `NMD_Status` / `NMD_Escape`. |
 | `<prefix>.fusions.tsv` | Exon-boundary, spliced-skipping, and discordant-pair fusions with `Gene_5p`, `Gene_3p`, `Split_Reads`, `Spanning_Pairs`, `Reading_Frame`, `Confidence`, `Filter` (screened by two-layer sequence-homology paralog + 3rd-gene CSG + index-verified pseudogene filters). |
 | `<prefix>.ase.{snps,genes}.tsv.gz` | BGZF single-pass CSG-WASP SNP-level and Simes gene-level Beta-Binomial ASE (`p0_hat`, `rho_hat`, `BH_FDR`, biological masks). |
 | `<prefix>.cis_splice.tsv.gz` | BGZF phased cis-ASTS (`DeltaPsi_Cis`, matched `cis_ref`/`cis_alt` overdispersed Beta-Binomial p-value, BH FDR). |
 | `<prefix>.cnv.{arms,segments,amplicons}.tsv` | 7-state CNV/cnLOH segments (`HomDel`, `HemDel`, `Neutral`, `cnLOH`, `Gain_2_1`, `BalGain_2_2`, `Amp_High`), per-arm calls, and multi-gene focal amplicons. |
-| `<prefix>.gene.tpm.tsv.gz` | BGZF VBEM expression: `Gene_ID`, `Gene_Name`, `Chrom`, `Strand`, `Counts`, `TPM`. |
+| `<prefix>.gene.tpm.tsv.gz` | BGZF VBEM expression: `Gene_ID`, `Gene_Name`, `Chrom`, `Strand`, `Counts`, `TPM` (skipped when `--emit-langur-quant` emits bias-corrected `.gene.tpm.gz`; `cohort-qc` reads both). |
 | `<prefix>.fingerprint.tsv` | DepMap/CCLE top matches, Beta-Binomial LOD scores, 2-line mixture call (`BIC`), reference-free contamination `Contam_Alpha`, and sex QC. |
 | `<prefix>.microbial.tsv` | Detected *Mycoplasma*, viral, cross-species, and 17-cassette PerturbAtlas vector hits with `Reads`, `RPM`, `Unique_Kmers`, and breadth. |
 | `<out>.cohort_{qc,kinship,swaps,median_baseline}.tsv` | Unified cross-assay cohort QC (10 canonical cols + `Assay`, `FP_Sites_Loaded`), pairwise kinship (`Sample_A`, `Sample_B`, `Shared_Sites`, `Discordant_Hom`, `Concordant_Sites`, `IBS_Rate`, `Kinship_Phi`, `Relationship`), flagged swap alerts (`Flag_Reason`), and optional `Gene_ID\tMedian_TPM` baseline. |

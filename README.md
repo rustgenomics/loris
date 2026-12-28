@@ -143,7 +143,7 @@ sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 2 -Z --no-progres
       -o results/RUN \
       --emit-langur-quant results/RUN_langur
 ```
-*(When `--emit-langur-quant` is set, 3'-UTR APA and 5'-hexamer/GC bias correction run ON by default with exact multi-wave SHA-256 parity across all 6 Langur outputs including `.map.gz` and `-t 1 == -t 4 == -t 8`; pass `--apa-bed <BED>` for curated PAS sites, or `--no-apa` / `--no-biascorrect` to disable.)*
+*(When `--emit-langur-quant` is set, 3'-UTR APA and 5'-hexamer/GC bias correction run ON by default with exact multi-wave SHA-256 parity across all 6 Langur outputs including `.map.gz` and `-t 1 == -t 4 == -t 8`, and duplicate `<out>.gene.tpm.tsv.gz` output is skipped automatically since Langur writes bias-corrected `<prefix>.gene.tpm.gz`; pass `--apa-bed <BED>` for curated PAS sites, `--no-apa` / `--no-biascorrect` to disable, or `--no-vcf` to skip `.variants.vcf.gz` when consuming `.variants.tsv.gz` in large cohorts.)*
 
 ### 3. Build an Optional `.gann v1` DB or `.xeno v1` Filter
 `build-db` compiles open-license plain or `.gz` tracks into a canonical `.gann v1` (`GENANN01`) database shared across `loris`, `spurfowl`, and `drongo` (legacy `.lann`/`.sann` DBs remain readable via `-d` and `inspect-db`):
@@ -219,12 +219,12 @@ loris compare -t 8 \
 
 | File | Description |
 | :--- | :--- |
-| `<prefix>.variants.{tsv,vcf}.gz` | Annotated expressed SNVs, indels, and rescued long ITDs with Beta-Binomial `QUAL`, ORF/HGVS, NMD/`NMD_Escape`, and artifact filters |
+| `<prefix>.variants.{tsv,vcf}.gz` | Annotated expressed SNVs, indels, and rescued long ITDs with Beta-Binomial `QUAL`, ORF/HGVS, NMD/`NMD_Escape`, and artifact filters (`.vcf.gz` omitted with `--no-vcf`) |
 | `<prefix>.fusions.tsv` | Discordant spanning and split-junction gene fusions with reading frame and paralog/readthrough filters |
 | `<prefix>.ase.{snps,genes}.tsv.gz` | Calibrated Beta-Binomial SNP-level and gene-level ASE calls |
 | `<prefix>.cis_splice.tsv.gz` | Single-pass cis-phased splice-altering (`DeltaPsi_Cis`) ASTS calls |
 | `<prefix>.cnv.{segments,arms,amplicons}.tsv` | 7-state joint Log2-TPM + BAF CNV/cnLOH segments, per-arm summaries, and focal amplicons |
-| `<prefix>.gene.tpm.tsv.gz` | Single-pass VBEM gene counts and TPMs |
+| `<prefix>.gene.tpm.tsv.gz` | Single-pass VBEM gene counts and TPMs (skipped when `--emit-langur-quant` emits bias-corrected `.gene.tpm.gz`; `cohort-qc` reads both) |
 | `<prefix>.qc.tsv` / `.fingerprint.tsv` / `.fp_sites.tsv.gz` / `.microbial.tsv` | Deterministic 2-line horizontal `.qc.tsv` (10 suite-wide leading columns + RNA-seq metrics), cell-line authentication, bare-chrom BGZF `.fp_sites.tsv.gz`, and microbial/viral/vector screening |
 | `<out>.cohort_{qc,kinship,swaps,median_baseline}.tsv` | Unified cross-assay cohort QC table, pairwise kinship (`IBS_Rate`, `Kinship_Phi`), flagged swap alerts, and reusable RNA-seq median CNV baseline |
 | `<prefix>.compare.*` | Paired Case-vs-Control QC, variant classes (`.tsv.gz` & 2-sample `.vcf.gz`), acquired LOH arms, control-normalized CNV/amplicons, `Delta_ASE`, and `DEG` |

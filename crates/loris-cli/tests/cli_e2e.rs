@@ -911,6 +911,10 @@ fn cli_joint_emit_langur_quant_and_novel_sj_pe_and_se_stdin() {
         let p = std::path::PathBuf::from(format!("{}{suf}", pe_quant.display()));
         assert!(p.exists(), "missing joint PE quant output {p:?}");
     }
+    assert!(
+        !std::path::PathBuf::from(format!("{}.gene.tpm.tsv.gz", pe_loris.display())).exists(),
+        "duplicate Loris .gene.tpm.tsv.gz must be omitted when --emit-langur-quant is set"
+    );
     let sj_txt = std::fs::read_to_string(&pe_sj).unwrap();
     assert!(sj_txt.contains("401\t800"), "expected cryptic junction 401..800 in {sj_txt}");
     let pas_txt = std::fs::read_to_string(&pe_pas).unwrap();
@@ -947,6 +951,10 @@ fn cli_joint_emit_langur_quant_and_novel_sj_pe_and_se_stdin() {
         assert!(p.exists(), "missing default joint SE quant output {p:?}");
     }
     assert!(dir.path().join("se_loris.qc.tsv").exists());
+    assert!(
+        !dir.path().join("se_loris.gene.tpm.tsv.gz").exists(),
+        "duplicate Loris .gene.tpm.tsv.gz must be omitted on SE --emit-langur-quant"
+    );
 
     // 3. `--no-apa --no-biascorrect` suppresses `.apa.gz` and disables bias correction cleanly
     let se_noapa_loris = dir.path().join("se_noapa_loris");
@@ -1523,5 +1531,224 @@ fn cli_build_db_gtf_subtracts_spliced_human_junction_kmers() {
         "expected build-db --gtf to subtract spliced exon-exon junction k-mers ({} vs {} without --gtf)",
         ann_with_gtf.microbial_kmers().len(),
         ann_no_gtf.microbial_kmers().len(),
+    );
+}
+
+#[test]
+fn cli_no_vcf_emit_langur_quant_tpm_dedup_cohort_fallback_and_determinism() {
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(2026_1227);
+    let chrom = rng.random_dna(5000);
+
+    let fa_p = dir.path().join("ref.fa");
+    let gtf_p = dir.path().join("ref.gtf");
+    std::fs::write(
+        &fa_p,
+        format!(">chr1\n{}\n", std::str::from_utf8(&chrom).unwrap()),
+    )
+    .unwrap();
+    // Two-exon gene G1 (1-based 501..900 and 1401..1800) so both Loris VBEM and Langur quant emit TPM
+    std::fs::write(
+        &gtf_p,
+        "chr1\tsim\texon\t501\t900\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n\
+         chr1\tsim\texon\t1401\t1800\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_loris");
+    let lidx_p = dir.path().join("ref.lidx");
+    assert!(Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "index",
+            "--fasta",
+            fa_p.to_str().unwrap(),
+            "--gtf",
+            gtf_p.to_str().unwrap(),
+            "-o",
+            lidx_p.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    // Build spliced transcript sequence + 60 PE reads with a planted SNV in exon 1
+    let mut tx: Vec<u8> = Vec::new();
+    tx.extend_from_slice(&chrom[500..900]);
+    tx.extend_from_slice(&chrom[1400..1800]);
+    let mut tx_alt = tx.clone();
+    tx_alt[120] = match tx_alt[120] {
+        b'A' => b'G',
+        _ => b'A',
+    };
+
+    let revcomp = |seq: &[u8]| -> Vec<u8> {
+        seq.iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => b'T',
+                b'T' => b'A',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'N',
+            })
+            .collect()
+    };
+    let read_gz = |p: std::path::PathBuf| -> String {
+        let mut s = String::new();
+        MultiGzDecoder::new(std::fs::File::open(p).unwrap())
+            .read_to_string(&mut s)
+            .unwrap();
+        s
+    };
+
+    let r1_p = dir.path().join("sample_R1.fq");
+    let r2_p = dir.path().join("sample_R2.fq");
+    let mut r1_buf = String::new();
+    let mut r2_buf = String::new();
+    let qual = "I".repeat(100);
+    for i in 0..60usize {
+        let src = if i % 2 == 0 { &tx_alt } else { &tx };
+        let off = 40 + (i % 10) * 5;
+        let f1 = &src[off..off + 100];
+        let f2 = revcomp(&src[off + 150..off + 250]);
+        r1_buf.push_str(&format!(
+            "@r{i}/1\n{}\n+\n{qual}\n",
+            std::str::from_utf8(f1).unwrap()
+        ));
+        r2_buf.push_str(&format!(
+            "@r{i}/2\n{}\n+\n{qual}\n",
+            std::str::from_utf8(&f2).unwrap()
+        ));
+    }
+    std::fs::write(&r1_p, &r1_buf).unwrap();
+    std::fs::write(&r2_p, &r2_buf).unwrap();
+
+    // 1. Default run (NO --emit-langur-quant, NO --no-vcf): emits .gene.tpm.tsv.gz AND .variants.vcf.gz
+    let def_out = dir.path().join("default_run");
+    assert!(Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "profile",
+            "-x",
+            lidx_p.to_str().unwrap(),
+            "-1",
+            r1_p.to_str().unwrap(),
+            "-2",
+            r2_p.to_str().unwrap(),
+            "--no-qc",
+            "-o",
+            def_out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(
+        dir.path().join("default_run.gene.tpm.tsv.gz").exists(),
+        "default profile without --emit-langur-quant must emit .gene.tpm.tsv.gz"
+    );
+    assert!(
+        dir.path().join("default_run.variants.tsv.gz").exists(),
+        "default profile must emit .variants.tsv.gz"
+    );
+    assert!(
+        dir.path().join("default_run.variants.vcf.gz").exists(),
+        "default profile without --no-vcf must emit .variants.vcf.gz"
+    );
+
+    // 2. Joint `--emit-langur-quant <same_prefix> --no-vcf` across -t 1, -t 4, -t 8:
+    //    - Omits duplicate .gene.tpm.tsv.gz (Langur emits .gene.tpm.gz)
+    //    - Omits .variants.vcf.gz (retains .variants.tsv.gz identical to default)
+    //    - 100% bit-identical across -t 1 == -t 4 == -t 8
+    let cohort_dir = dir.path().join("joint_cohort");
+    std::fs::create_dir_all(&cohort_dir).unwrap();
+    let prefixes = [
+        ("s_t1", "1"),
+        ("s_t4", "4"),
+        ("s_t8", "8"),
+    ];
+    for (name, t) in prefixes {
+        let p = cohort_dir.join(name);
+        assert!(Command::new(bin)
+            .args([
+                "-t",
+                t,
+                "profile",
+                "-x",
+                lidx_p.to_str().unwrap(),
+                "-1",
+                r1_p.to_str().unwrap(),
+                "-2",
+                r2_p.to_str().unwrap(),
+                "--no-qc",
+                "--no-vcf",
+                "--sample-name",
+                name,
+                "--emit-langur-quant",
+                p.to_str().unwrap(),
+                "-o",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(
+            !cohort_dir.join(format!("{name}.gene.tpm.tsv.gz")).exists(),
+            "{name}: duplicate .gene.tpm.tsv.gz must be omitted with --emit-langur-quant"
+        );
+        assert!(
+            !cohort_dir.join(format!("{name}.variants.vcf.gz")).exists(),
+            "{name}: .variants.vcf.gz must be omitted with --no-vcf"
+        );
+        for ext in [".gene.tpm.gz", ".psi.gz", ".variants.tsv.gz", ".cnv.arms.tsv", ".qc.tsv"] {
+            assert!(
+                cohort_dir.join(format!("{name}{ext}")).exists(),
+                "{name}: expected output {name}{ext}"
+            );
+        }
+    }
+
+    // Verify .variants.tsv.gz matches default run and -t 1 == -t 4 == -t 8 determinism
+    let def_vars = read_gz(dir.path().join("default_run.variants.tsv.gz"));
+    for ext in [".variants.tsv.gz", ".gene.tpm.gz", ".psi.gz", ".cnv.arms.tsv"] {
+        let b1 = std::fs::read(cohort_dir.join(format!("s_t1{ext}"))).unwrap();
+        let b4 = std::fs::read(cohort_dir.join(format!("s_t4{ext}"))).unwrap();
+        let b8 = std::fs::read(cohort_dir.join(format!("s_t8{ext}"))).unwrap();
+        assert_eq!(b1, b4, "determinism mismatch (-t 1 vs -t 4) on {ext}");
+        assert_eq!(b1, b8, "determinism mismatch (-t 1 vs -t 8) on {ext}");
+    }
+    assert_eq!(
+        read_gz(cohort_dir.join("s_t1.variants.tsv.gz")),
+        def_vars,
+        "--no-vcf + --emit-langur-quant must not alter .variants.tsv.gz"
+    );
+
+    // 3. `loris cohort-qc` on `joint_cohort/` (which has ONLY Langur `.gene.tpm.gz` and NO
+    //    `.gene.tpm.tsv.gz`) must fall back cleanly and emit `<out>.cohort_median_baseline.tsv`!
+    let merged_out = dir.path().join("langur_fallback_cohort");
+    assert!(Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "cohort-qc",
+            "-i",
+            cohort_dir.to_str().unwrap(),
+            "-o",
+            merged_out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let base_path = dir.path().join("langur_fallback_cohort.cohort_median_baseline.tsv");
+    assert!(
+        base_path.exists(),
+        "cohort-qc must fall back to Langur .gene.tpm.gz and emit cohort_median_baseline.tsv"
+    );
+    let base_txt = std::fs::read_to_string(&base_path).unwrap();
+    assert!(
+        base_txt.contains("G1\t"),
+        "expected G1 in Langur-fallback cohort_median_baseline.tsv, got:\n{base_txt}"
     );
 }
