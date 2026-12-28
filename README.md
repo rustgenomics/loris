@@ -13,7 +13,7 @@ Loris is written in safe Rust (`#![forbid(unsafe_code)]`, zero direct `memmap2`)
 ## Installation
 
 ### From crates.io
-Requires Rust >= 1.87, `cmake`, and a C compiler (for `zlib-ng`):
+Requires Rust >= 1.87 (pure-Rust SIMD `zlib-rs` backend):
 ```bash
 cargo install loris
 ```
