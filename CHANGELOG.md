@@ -4,6 +4,15 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] - 2026-12-30
+
+### Added
+- **Post-hoc multi-replicate `loris compare` (`--case-prefixes` / `--control-prefixes`, `posthoc_compare.rs`):**
+  - Runs directly on existing `loris profile` outputs in `< 1 s` with **zero FASTQ re-alignment** (compatible with `--no-vcf`, `--emit-langur-quant`, `--variants-filter`, and `--no-qc`; existing 1-vs-1 FASTQ mode stays 100% unchanged).
+  - Performs **all-pairs same-donor identity & swap verification** across all `N + M` replicates via `.fp_sites.tsv.gz` (`.compare.kinship.tsv` + `.compare.qc.tsv`).
+  - Emits **replicate-concordant variant diffs** (`.compare.variants.tsv.gz`: `Case_Reps_Pass/N`, `Control_Reps_Any/M`, mean VAF, pooled Fisher + BH FDR, and Control/Case gene TPM lookup supporting both `.gene.tpm.tsv.gz` and Langur `.gene.tpm.gz`, distinguishing `Putative_Acquired` from `Control_Gene_Unexpressed` and `SingleRep_Case`), **replicate-concordant fusions** (`.compare.fusions.tsv`), **Control-anchored arm CNV & `Delta_BAF` LOH** (`.compare.loh.arms.tsv`), and **replicate-aware `Delta_ASE`** (`.compare.ase.tsv.gz`: combined pooled Fisher + two-sided Welch t-test across biological replicates before BH FDR).
+  - Optional tuning flags: `--min-case-reps`, `--min-control-reps` (default strict majority `(N/2 + 1).min(N)`), `--min-ctrl-gene-tpm` (default `1.0`), and `--gzip-level` (default `1`).
+
 ## [0.5.4] - 2026-12-30
 
 ### Added & Improved

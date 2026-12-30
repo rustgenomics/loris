@@ -19,7 +19,7 @@ description: >-
 
 # Loris Zero-BAM RNA-seq Genomic Profiling Workflow
 
-**Loris** (`v0.5.4`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/rustgenomics/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/rustgenomics/genomics-rs) (`genomics-qc 0.4.5`). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling (including heterozygous `25–100%` VAF `±20 bp` splice-flank mutations with protected canonical `±1–2 bp` GT/AG drivers, left-normalized `24–180 bp` long ITDs, and gap-margin-trimmed CIGAR-`M` cis-indel pileup), zero-BAM gene fusions (with two-layer sequence-homology paralog filtering), WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC (plus instant zero-index `loris qc`), optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and symmetric Case-vs-Control `compare` across 9 subcommands:
+**Loris** (`v0.5.5`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/rustgenomics/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/rustgenomics/genomics-rs) (`genomics-qc 0.4.5`). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling (including heterozygous `25–100%` VAF `±20 bp` splice-flank mutations with protected canonical `±1–2 bp` GT/AG drivers, left-normalized `24–180 bp` long ITDs, and gap-margin-trimmed CIGAR-`M` cis-indel pileup), zero-BAM gene fusions (with two-layer sequence-homology paralog filtering), WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC (plus instant zero-index `loris qc`), optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and symmetric Case-vs-Control `compare` across 9 subcommands:
 
 `index` · `inspect-index` · `build-db` · `inspect-db` · `build-xeno` · `profile` · `qc` · `cohort-qc` · `compare`
 
@@ -208,11 +208,19 @@ In batch mode `-o` is an output directory writing per-sample `<out>/<sample>.*`,
 
 ---
 
-## 6. Paired Case vs. Control Comparison (`compare`)
+## 6. Case vs. Control Comparison (`compare`)
 
-Use for drug-resistant vs. parental cell lines, tumor vs. matched normal, or relapse vs. primary pairs:
+Supports two mutually exclusive modes — **post-hoc multi-replicate** (zero re-alignment on existing `loris profile` outputs) and **1-vs-1 FASTQ** (exact raw-pileup control depth):
 
 ```bash
+# Post-hoc multi-replicate (3v3 Resistant vs. Parental; zero re-alignment, compatible with --no-vcf & --emit-langur-quant):
+loris compare \
+  --case-name Resistant --case-prefixes results/R1,results/R2,results/R3 \
+  --control-name Parental --control-prefixes results/P1,results/P2,results/P3 \
+  --gzip-level 6 \
+  -o results/Res_vs_Par
+
+# 1-vs-1 directly from FASTQs:
 loris compare -t 16 \
   -x grch38_v50_variant.lidx \
   -d genomics_grch38.gann \
@@ -224,7 +232,7 @@ loris compare -t 16 \
   -o results/HCC827_GR_vs_Par
 ```
 
-Verifies same-donor identity (`Same_Donor_Confirmed`, `Same_Donor_Subline`, `Same_Donor_High_LOH`, `Related_or_Contaminated`, vs. `SAMPLE_SWAP_MISMATCH`), classifies variants (`Acquired`, `Clonal_Expansion`, `Lost_or_Depleted`, `Control_Unexpressed`, `Shared`), and emits control-anchored CNV/amplicons, acquired arm-level LOH (`Delta_BAF`), `Delta_ASE`, and `DEG`.
+Post-hoc mode verifies all-pairs same-donor identity across all `N + M` replicates (`.compare.kinship.tsv`), emits replicate-concordant variants (`.compare.variants.tsv.gz`: `Putative_Acquired`, `Control_Gene_Unexpressed`, `SingleRep_Case`, `Clonal_Expansion`, `Lost_or_Depleted`, `Shared`; optional `--min-case-reps`, `--min-control-reps`, `--min-ctrl-gene-tpm`), replicate-concordant fusions (`.compare.fusions.tsv`), Control-anchored arm CNV/`Delta_BAF` LOH (`.compare.loh.arms.tsv`), and Welch+Fisher replicate-aware `Delta_ASE` (`.compare.ase.tsv.gz`). FASTQ mode verifies 1-vs-1 same-donor identity (`Same_Donor_Confirmed`, `Same_Donor_Subline`, `Same_Donor_High_LOH`, `Related_or_Contaminated`, vs. `SAMPLE_SWAP_MISMATCH`), classifies variants (`Acquired`, `Clonal_Expansion`, `Lost_or_Depleted`, `Control_Unexpressed`, `Shared`), and emits control-anchored CNV/amplicons, acquired arm-level LOH (`Delta_BAF`), `Delta_ASE`, and `DEG`.
 
 ---
 

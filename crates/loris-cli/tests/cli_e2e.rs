@@ -1958,3 +1958,168 @@ fn cli_gzip_level_langur_compaction_forwarding_and_variants_filter_determinism()
         );
     }
 }
+
+#[test]
+fn cli_compare_posthoc_multi_replicate_from_loris_profile_outputs_and_determinism() {
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(2026_1231);
+    let mut chrom = rng.random_dna(3000);
+    chrom[900] = b'G';
+    chrom[901] = b'T';
+    chrom[1398] = b'A';
+    chrom[1399] = b'G';
+    let fa_p = dir.path().join("ref.fa");
+    let gtf_p = dir.path().join("ref.gtf");
+    std::fs::write(&fa_p, format!(">chr1\n{}\n", std::str::from_utf8(&chrom).unwrap())).unwrap();
+    std::fs::write(
+        &gtf_p,
+        "chr1\tsim\texon\t501\t900\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n\
+         chr1\tsim\texon\t1401\t1800\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_loris");
+    let lidx_p = dir.path().join("ref.lidx");
+    assert!(Command::new(bin)
+        .args([
+            "-t", "2", "index",
+            "--fasta", fa_p.to_str().unwrap(),
+            "--gtf", gtf_p.to_str().unwrap(),
+            "-o", lidx_p.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let revcomp = |seq: &[u8]| -> Vec<u8> {
+        seq.iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => b'T',
+                b'T' => b'A',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'N',
+            })
+            .collect()
+    };
+    let read_gz = |p: std::path::PathBuf| -> String {
+        let mut s = String::new();
+        MultiGzDecoder::new(std::fs::File::open(p).unwrap())
+            .read_to_string(&mut s)
+            .unwrap();
+        s
+    };
+
+    let mut tx_ref: Vec<u8> = Vec::new();
+    tx_ref.extend_from_slice(&chrom[500..900]);
+    tx_ref.extend_from_slice(&chrom[1400..1800]);
+    let mut tx_acq = tx_ref.clone();
+    tx_acq[120] = if tx_acq[120] == b'A' { b'G' } else { b'A' };
+    let mut tx_shared = tx_ref.clone();
+    tx_shared[240] = if tx_shared[240] == b'C' { b'T' } else { b'C' };
+
+    let run_profile_rep = |name: &str, has_acq: bool| -> std::path::PathBuf {
+        let r1_p = dir.path().join(format!("{name}_R1.fq"));
+        let r2_p = dir.path().join(format!("{name}_R2.fq"));
+        let mut r1_buf = String::new();
+        let mut r2_buf = String::new();
+        let qual = "I".repeat(100);
+        for i in 0..60usize {
+            let src = if i % 3 == 0 {
+                &tx_shared
+            } else if has_acq && i % 3 == 1 {
+                &tx_acq
+            } else {
+                &tx_ref
+            };
+            let off = 40 + (i % 10) * 5;
+            let f1 = &src[off..off + 100];
+            let f2 = revcomp(&src[off + 150..off + 250]);
+            r1_buf.push_str(&format!("@r{i}/1\n{}\n+\n{qual}\n", std::str::from_utf8(f1).unwrap()));
+            r2_buf.push_str(&format!("@r{i}/2\n{}\n+\n{qual}\n", std::str::from_utf8(&f2).unwrap()));
+        }
+        std::fs::write(&r1_p, &r1_buf).unwrap();
+        std::fs::write(&r2_p, &r2_buf).unwrap();
+        let out_p = dir.path().join(name);
+        assert!(Command::new(bin)
+            .args([
+                "-t", "2", "profile", "-x", lidx_p.to_str().unwrap(),
+                "-1", r1_p.to_str().unwrap(), "-2", r2_p.to_str().unwrap(),
+                "--no-qc", "--no-vcf", "--sample-name", name,
+                "--emit-langur-quant", out_p.to_str().unwrap(),
+                "--compact-psi", "--no-jnc", "--no-isoform-tpm",
+                "-o", out_p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        out_p
+    };
+
+    let c1 = run_profile_rep("Res1", true);
+    let c2 = run_profile_rep("Res2", true);
+    let p1 = run_profile_rep("Par1", false);
+    let p2 = run_profile_rep("Par2", false);
+
+    let case_csv = format!("{},{}", c1.display(), c2.display());
+    let ctrl_csv = format!("{},{}", p1.display(), p2.display());
+
+    // 1. Verify mode-mixing guardrail rejects --case-prefixes + -x
+    let bad = Command::new(bin)
+        .args([
+            "compare", "-x", lidx_p.to_str().unwrap(),
+            "--case-prefixes", &case_csv,
+            "--control-prefixes", &ctrl_csv,
+            "-o", dir.path().join("bad_mix").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "mixing --case-prefixes and -x must fail");
+
+    // 2. Run post-hoc 2v2 compare at -t 1 and -t 4 with --gzip-level 6
+    let out_t1 = dir.path().join("cmp_t1");
+    let out_t4 = dir.path().join("cmp_t4");
+    for (t, out_p) in [("1", &out_t1), ("4", &out_t4)] {
+        let st = Command::new(bin)
+            .args([
+                "-t", t, "compare",
+                "--case-name", "Resistant",
+                "--control-name", "Parental",
+                "--case-prefixes", &case_csv,
+                "--control-prefixes", &ctrl_csv,
+                "--gzip-level", "6",
+                "-o", out_p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "posthoc compare -t {t} failed: {}", String::from_utf8_lossy(&st.stderr));
+    }
+
+    for ext in [
+        ".compare.qc.tsv",
+        ".compare.kinship.tsv",
+        ".compare.variants.tsv.gz",
+        ".compare.fusions.tsv",
+        ".compare.loh.arms.tsv",
+        ".compare.ase.tsv.gz",
+    ] {
+        let b1 = std::fs::read(format!("{}{ext}", out_t1.display())).unwrap();
+        let b4 = std::fs::read(format!("{}{ext}", out_t4.display())).unwrap();
+        assert_eq!(b1, b4, "posthoc compare determinism mismatch (-t 1 vs -t 4) on {ext}");
+    }
+
+    let qc_txt = std::fs::read_to_string(format!("{}.compare.qc.tsv", out_t1.display())).unwrap();
+    assert!(qc_txt.contains("Mode\tPosthoc_Replicate_Compare"), "unexpected qc:\n{qc_txt}");
+    assert!(qc_txt.contains("Putative_Acquired_Variants\t1"), "expected 1 Putative_Acquired variant:\n{qc_txt}");
+
+    let vars_txt = read_gz(std::path::PathBuf::from(format!("{}.compare.variants.tsv.gz", out_t1.display())));
+    assert!(
+        vars_txt.contains("\tPutative_Acquired\t") && vars_txt.contains("\t2/2\t2/2\t0/2\t0/2\t"),
+        "expected 2/2 vs 0/2 Putative_Acquired variant in compare.variants.tsv.gz:\n{vars_txt}"
+    );
+    assert!(
+        vars_txt.contains("\tShared\t"),
+        "expected Shared variant in compare.variants.tsv.gz:\n{vars_txt}"
+    );
+}

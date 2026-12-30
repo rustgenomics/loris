@@ -19,6 +19,7 @@ pub mod lann;
 pub mod microbial;
 pub mod orf;
 pub mod pileup;
+pub mod posthoc_compare;
 pub mod rescue;
 pub mod sim;
 pub mod variants;

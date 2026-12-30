@@ -204,6 +204,14 @@ loris cohort-qc -t 8 \
 
 ### 6. Compare Case vs. Control (`compare`)
 ```bash
+# Post-hoc multi-replicate comparison directly on existing `loris profile` outputs (zero re-alignment):
+loris compare \
+  --case-name Resistant --case-prefixes results/R1,results/R2,results/R3 \
+  --control-name Parental --control-prefixes results/P1,results/P2,results/P3 \
+  --gzip-level 6 \
+  -o results/Res_vs_Par
+
+# Or 1-vs-1 directly from FASTQs (exact raw-pileup control depth):
 loris compare -t 8 \
   -x grch38_v50_variant.lidx \
   -d genomics_grch38.gann \
@@ -227,7 +235,7 @@ loris compare -t 8 \
 | `<prefix>.gene.tpm.tsv.gz` | Single-pass VBEM gene counts and TPMs (skipped when `--emit-langur-quant` emits bias-corrected `.gene.tpm.gz`; `cohort-qc` reads both) |
 | `<prefix>.qc.tsv` / `.fingerprint.tsv` / `.fp_sites.tsv.gz` / `.microbial.tsv` | Deterministic 2-line horizontal `.qc.tsv` (10 suite-wide leading columns + RNA-seq metrics), cell-line authentication, bare-chrom BGZF `.fp_sites.tsv.gz`, and microbial/viral/vector screening |
 | `<out>.cohort_{qc,kinship,swaps,median_baseline}.tsv` | Unified cross-assay cohort QC table, pairwise kinship (`IBS_Rate`, `Kinship_Phi`), flagged swap alerts, and reusable RNA-seq median CNV baseline |
-| `<prefix>.compare.*` | Paired Case-vs-Control QC, variant classes (`.tsv.gz` & 2-sample `.vcf.gz`), acquired LOH arms, control-normalized CNV/amplicons, `Delta_ASE`, and `DEG` |
+| `<prefix>.compare.*` | Case-vs-Control QC, all-pairs kinship & replicate-concordant variants/fusions/LOH/Welch `Delta_ASE` (post-hoc mode), or 1-vs-1 FASTQ variant classes (`.tsv.gz` & 2-sample `.vcf.gz`), acquired LOH arms, control-normalized CNV/amplicons, `Delta_ASE`, and `DEG` |
 
 ---
 

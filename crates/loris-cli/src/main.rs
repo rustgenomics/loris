@@ -58,6 +58,12 @@ use loris_core::pileup::{
     run_single_pass_profile_compact, CompactAlleleObsMap, PendingPostPass, ProfileConfig,
     ProfileResult, TrackedSiteIndex,
 };
+use loris_core::posthoc_compare::{
+    compare_posthoc_replicates, write_posthoc_compare_ase_tsv_gz,
+    write_posthoc_compare_fusions_tsv, write_posthoc_compare_kinship_tsv,
+    write_posthoc_compare_loh_arms_tsv, write_posthoc_compare_qc_tsv,
+    write_posthoc_compare_variants_tsv_gz, PosthocCompareConfig, PosthocVariantClass,
+};
 use loris_core::variants::{
     extract_variant_candidates, finalize_variant_candidates, write_variants_tsv_gz_with_options,
     write_variants_vcf_gz_with_options, StagedVariantCandidates, VariantCallConfig, VariantSiteSet,
@@ -498,42 +504,76 @@ enum Commands {
         xeno_filter: Option<PathBuf>,
     },
 
-    /// Compare a Case vs. Control RNA-seq pair (drug-resistant vs. parental cell line, tumor vs. matched normal, or relapse vs. primary).
+    /// Compare Case vs. Control RNA-seq (either post-hoc multi-replicate from existing `loris profile`
+    /// outputs via `--case-prefixes`/`--control-prefixes`, or 1-vs-1 directly from FASTQs via `-x` +
+    /// `--case-r1`/`--control-r1`).
     Compare {
-        /// Path to `.lidx v2` splice-graph index.
-        #[arg(short = 'x', long = "index")]
-        index: PathBuf,
-        /// Optional `.gann` / `.lann` / `.sann` companion annotation & cell-line/microbial DB.
-        #[arg(short = 'd', long = "db")]
+        /// Case `loris profile` output prefixes for post-hoc multi-replicate comparison (comma-separated or repeatable; zero re-alignment).
+        #[arg(
+            long = "case-prefixes",
+            value_delimiter = ',',
+            num_args = 1..,
+            conflicts_with_all = ["index", "case_r1", "case_r2", "control_r1", "control_r2"],
+            help_heading = "Post-Hoc Replicate Inputs"
+        )]
+        case_prefixes: Vec<PathBuf>,
+        /// Control `loris profile` output prefixes for post-hoc multi-replicate comparison (comma-separated or repeatable; zero re-alignment).
+        #[arg(
+            long = "control-prefixes",
+            value_delimiter = ',',
+            num_args = 1..,
+            conflicts_with_all = ["index", "case_r1", "case_r2", "control_r1", "control_r2"],
+            help_heading = "Post-Hoc Replicate Inputs"
+        )]
+        control_prefixes: Vec<PathBuf>,
+        /// Minimum PASS Case replicates for `Putative_Acquired`/`Clonal_Expansion`/`Acquired_Fusion`
+        /// in post-hoc mode (default: strict majority `(N/2 + 1).min(N)`).
+        #[arg(long = "min-case-reps", requires = "case_prefixes", help_heading = "Post-Hoc Replicate Inputs")]
+        min_case_reps: Option<usize>,
+        /// Minimum PASS Control replicates for `Lost_or_Depleted`/`Lost_Fusion` in post-hoc mode
+        /// (default: strict majority `(M/2 + 1).min(M)`).
+        #[arg(long = "min-control-reps", requires = "control_prefixes", help_heading = "Post-Hoc Replicate Inputs")]
+        min_control_reps: Option<usize>,
+        /// Minimum mean Control gene TPM to call `Putative_Acquired` vs. `Control_Gene_Unexpressed` in post-hoc mode (default 1.0).
+        #[arg(long = "min-ctrl-gene-tpm", default_value_t = 1.0, requires = "case_prefixes", help_heading = "Post-Hoc Replicate Inputs")]
+        min_ctrl_gene_tpm: f64,
+        /// BGZF compression level (`0..=9`; default `1` = fast) for `.gz` outputs in post-hoc mode.
+        #[arg(long = "gzip-level", default_value_t = 1, help_heading = "Post-Hoc Replicate Inputs")]
+        gzip_level: u32,
+        /// Path to `.lidx v2` splice-graph index (1-vs-1 FASTQ mode).
+        #[arg(short = 'x', long = "index", help_heading = "1-vs-1 FASTQ Inputs")]
+        index: Option<PathBuf>,
+        /// Optional `.gann` / `.lann` / `.sann` companion annotation & cell-line/microbial DB (1-vs-1 FASTQ mode).
+        #[arg(short = 'd', long = "db", help_heading = "1-vs-1 FASTQ Inputs")]
         db: Option<PathBuf>,
         /// Allow proceeding with a warning if companion DB REF alleles disagree with `.lidx`.
-        #[arg(long = "force-db", default_value_t = false)]
+        #[arg(long = "force-db", default_value_t = false, help_heading = "1-vs-1 FASTQ Inputs")]
         force_db: bool,
-        /// Optional reference GTF2.2 for standalone ORF / protein HGVS / NMD annotation.
-        #[arg(long = "gtf")]
+        /// Optional reference GTF2.2 for standalone ORF / protein HGVS / NMD annotation (1-vs-1 FASTQ mode).
+        #[arg(long = "gtf", help_heading = "1-vs-1 FASTQ Inputs")]
         gtf: Option<PathBuf>,
-        /// Optional Panel of Normals (PoN) VCF/TSV artifact blacklist.
-        #[arg(long = "pon")]
+        /// Optional Panel of Normals (PoN) VCF/TSV artifact blacklist (1-vs-1 FASTQ mode).
+        #[arg(long = "pon", help_heading = "1-vs-1 FASTQ Inputs")]
         pon: Option<PathBuf>,
-        /// Case sample label (e.g., `HCC827_GR` or `Tumor`, default `CASE`).
+        /// Case sample/group label (e.g., `HCC827_GR` or `Resistant`, default `CASE`).
         #[arg(long = "case-name", default_value = "CASE")]
         case_name: String,
-        /// Case R1 (or single-end) FASTQ file.
-        #[arg(long = "case-r1")]
-        case_r1: PathBuf,
-        /// Optional Case R2 paired-end FASTQ file.
-        #[arg(long = "case-r2")]
+        /// Case R1 (or single-end) FASTQ file (1-vs-1 FASTQ mode).
+        #[arg(long = "case-r1", help_heading = "1-vs-1 FASTQ Inputs")]
+        case_r1: Option<PathBuf>,
+        /// Optional Case R2 paired-end FASTQ file (1-vs-1 FASTQ mode).
+        #[arg(long = "case-r2", help_heading = "1-vs-1 FASTQ Inputs")]
         case_r2: Option<PathBuf>,
-        /// Control sample label (e.g., `HCC827_Par` or `Normal`, default `CONTROL`).
+        /// Control sample/group label (e.g., `HCC827_Par` or `Parental`, default `CONTROL`).
         #[arg(long = "control-name", default_value = "CONTROL")]
         control_name: String,
-        /// Control R1 (or single-end) FASTQ file.
-        #[arg(long = "control-r1")]
-        control_r1: PathBuf,
-        /// Optional Control R2 paired-end FASTQ file.
-        #[arg(long = "control-r2")]
+        /// Control R1 (or single-end) FASTQ file (1-vs-1 FASTQ mode).
+        #[arg(long = "control-r1", help_heading = "1-vs-1 FASTQ Inputs")]
+        control_r1: Option<PathBuf>,
+        /// Optional Control R2 paired-end FASTQ file (1-vs-1 FASTQ mode).
+        #[arg(long = "control-r2", help_heading = "1-vs-1 FASTQ Inputs")]
         control_r2: Option<PathBuf>,
-        /// Output prefix (emits `.compare.qc.tsv`, `.compare.variants.{tsv,vcf}.gz`, `.compare.loh.arms.tsv`, `.compare.cnv.{arms,segments,amplicons}.tsv`, `.compare.ase.tsv.gz`, `.compare.deg.tsv.gz`).
+        /// Output prefix (post-hoc mode emits `.compare.{qc,kinship,fusions,loh.arms}.tsv` + `.compare.{variants,ase}.tsv.gz`; FASTQ mode emits `.compare.qc.tsv`, `.compare.variants.{tsv,vcf}.gz`, `.compare.loh.arms.tsv`, `.compare.cnv.{arms,segments,amplicons}.tsv`, `.compare.ase.tsv.gz`, `.compare.deg.tsv.gz`).
         #[arg(short = 'o', long = "out")]
         out: PathBuf,
         /// Library strandedness (`auto`, `fr`, `rf`, `unstranded`; default `auto`).
@@ -2751,6 +2791,12 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Compare {
+            case_prefixes,
+            control_prefixes,
+            min_case_reps,
+            min_control_reps,
+            min_ctrl_gene_tpm,
+            gzip_level,
             index,
             db,
             force_db,
@@ -2774,6 +2820,145 @@ fn run(cli: Cli) -> Result<()> {
             filter_xspecies,
             xeno_filter,
         } => {
+            if gzip_level > 9 {
+                return Err(LorisError::InvalidParam(format!(
+                    "invalid --gzip-level {gzip_level} (expected 0..=9)"
+                )));
+            }
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+
+            let posthoc_mode = !case_prefixes.is_empty() || !control_prefixes.is_empty();
+            if posthoc_mode {
+                if case_prefixes.is_empty() || control_prefixes.is_empty() {
+                    return Err(LorisError::InvalidParam(
+                        "post-hoc compare mode requires both --case-prefixes and --control-prefixes"
+                            .into(),
+                    ));
+                }
+                if !min_ctrl_gene_tpm.is_finite() || min_ctrl_gene_tpm < 0.0 {
+                    return Err(LorisError::InvalidParam(format!(
+                        "invalid --min-ctrl-gene-tpm {min_ctrl_gene_tpm} (expected finite >= 0.0)"
+                    )));
+                }
+                if min_case_reps == Some(0) || min_control_reps == Some(0) {
+                    return Err(LorisError::InvalidParam(
+                        "--min-case-reps and --min-control-reps must be >= 1".into(),
+                    ));
+                }
+                let t0 = Instant::now();
+                let ph_cfg = PosthocCompareConfig {
+                    min_case_reps,
+                    min_ctrl_reps: min_control_reps,
+                    min_ctrl_gene_tpm,
+                    ..PosthocCompareConfig::default()
+                };
+                let res = compare_posthoc_replicates(
+                    &case_name,
+                    &case_prefixes,
+                    &control_name,
+                    &control_prefixes,
+                    &ph_cfg,
+                )?;
+                let comp = Compression::new(gzip_level);
+                write_posthoc_compare_qc_tsv(
+                    &PathBuf::from(format!("{}.compare.qc.tsv", out.display())),
+                    &res,
+                )?;
+                write_posthoc_compare_kinship_tsv(
+                    &PathBuf::from(format!("{}.compare.kinship.tsv", out.display())),
+                    &res.kinship,
+                )?;
+                write_posthoc_compare_variants_tsv_gz(
+                    &PathBuf::from(format!("{}.compare.variants.tsv.gz", out.display())),
+                    &res.variants,
+                    comp,
+                )?;
+                write_posthoc_compare_fusions_tsv(
+                    &PathBuf::from(format!("{}.compare.fusions.tsv", out.display())),
+                    &res.fusions,
+                )?;
+                write_posthoc_compare_loh_arms_tsv(
+                    &PathBuf::from(format!("{}.compare.loh.arms.tsv", out.display())),
+                    &res.arm_loh,
+                )?;
+                write_posthoc_compare_ase_tsv_gz(
+                    &PathBuf::from(format!("{}.compare.ase.tsv.gz", out.display())),
+                    &res.diff_ase,
+                    comp,
+                )?;
+
+                let n_acq = res
+                    .variants
+                    .iter()
+                    .filter(|v| v.class == PosthocVariantClass::PutativeAcquired)
+                    .count();
+                let n_exp = res
+                    .variants
+                    .iter()
+                    .filter(|v| v.class == PosthocVariantClass::ClonalExpansion)
+                    .count();
+                let n_lost = res
+                    .variants
+                    .iter()
+                    .filter(|v| v.class == PosthocVariantClass::LostOrDepleted)
+                    .count();
+                let n_unexp = res
+                    .variants
+                    .iter()
+                    .filter(|v| v.class == PosthocVariantClass::ControlGeneUnexpressed)
+                    .count();
+                let n_acq_fus = res
+                    .fusions
+                    .iter()
+                    .filter(|f| f.compare_class == "Acquired_Fusion")
+                    .count();
+                let n_loh = res
+                    .arm_loh
+                    .iter()
+                    .filter(|a| a.status != "Unchanged")
+                    .count();
+                let n_ase = res.diff_ase.iter().filter(|s| s.significant).count();
+                println!(
+                    "Loris compare (post-hoc {}v{}) done in {:.2}s | {} vs {} | identity={} (swaps={}) | acquired={} expanded={} lost={} ctrl_unexpr={} | acq_fusions={} loh_arms={} diff_ase={}/{}",
+                    res.case_n,
+                    res.ctrl_n,
+                    t0.elapsed().as_secs_f64(),
+                    res.case_label,
+                    res.control_label,
+                    res.identity_status,
+                    res.swapped_pairs,
+                    n_acq,
+                    n_exp,
+                    n_lost,
+                    n_unexp,
+                    n_acq_fus,
+                    n_loh,
+                    n_ase,
+                    res.diff_ase.len(),
+                );
+                return Ok(());
+            }
+
+            let index = index.ok_or_else(|| {
+                LorisError::InvalidParam(
+                    "loris compare requires either (--case-prefixes & --control-prefixes) or (-x/--index, --case-r1 & --control-r1)".into(),
+                )
+            })?;
+            let case_r1 = case_r1.ok_or_else(|| {
+                LorisError::InvalidParam(
+                    "1-vs-1 FASTQ compare mode requires --case-r1 (or use --case-prefixes & --control-prefixes for post-hoc mode)".into(),
+                )
+            })?;
+            let control_r1 = control_r1.ok_or_else(|| {
+                LorisError::InvalidParam(
+                    "1-vs-1 FASTQ compare mode requires --control-r1 (or use --case-prefixes & --control-prefixes for post-hoc mode)".into(),
+                )
+            })?;
+
             if !min_vaf.is_finite() || !(0.0..=1.0).contains(&min_vaf) {
                 return Err(LorisError::InvalidParam(format!(
                     "invalid --min-vaf value {min_vaf} (expected finite value in 0.0..=1.0)"
@@ -2794,11 +2979,6 @@ fn run(cli: Cli) -> Result<()> {
                     "invalid --stranded value '{stranded}' (expected auto|fr|rf|unstranded)"
                 ))
             })?;
-            if let Some(parent) = out.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
-            }
 
             if let Some(ref gp) = gtf {
                 verify_readable_file(gp)?;
