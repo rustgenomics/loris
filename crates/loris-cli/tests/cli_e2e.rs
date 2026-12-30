@@ -2115,8 +2115,10 @@ fn cli_compare_posthoc_multi_replicate_from_loris_profile_outputs_and_determinis
 
     let vars_txt = read_gz(std::path::PathBuf::from(format!("{}.compare.variants.tsv.gz", out_t1.display())));
     assert!(
-        vars_txt.contains("\tPutative_Acquired\t") && vars_txt.contains("\t2/2\t2/2\t0/2\t0/2\t"),
-        "expected 2/2 vs 0/2 Putative_Acquired variant in compare.variants.tsv.gz:\n{vars_txt}"
+        vars_txt.contains("\tPutative_Acquired\t")
+            && vars_txt.contains("\t2/2\t2/2\t0/2\t0/2\t")
+            && vars_txt.contains("\t0\t0\tNA\tNA\t"),
+        "expected 2/2 vs 0/2 Putative_Acquired variant with NA Fisher_P/Q_Value in compare.variants.tsv.gz:\n{vars_txt}"
     );
     assert!(
         vars_txt.contains("\tShared\t"),

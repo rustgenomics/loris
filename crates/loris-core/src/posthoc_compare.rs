@@ -175,8 +175,11 @@ pub struct PosthocVariantRow {
     pub case_total_alt: u32,
     pub ctrl_total_dp: u32,
     pub ctrl_total_alt: u32,
-    pub fisher_p: f64,
-    pub q_value: f64,
+    /// Two-sided 2×2 Fisher exact p-value on pooled counts (`None` / `NA` when either group has
+    /// `0` observed depth in `.variants.tsv.gz`).
+    pub fisher_p: Option<f64>,
+    /// BH-adjusted FDR computed strictly across variants with `fisher_p.is_some()` (`None` / `NA` otherwise).
+    pub q_value: Option<f64>,
     pub best_qual: f64,
     pub gene: String,
     pub transcript: String,
@@ -1285,9 +1288,14 @@ pub fn compare_posthoc_replicates(
         let fisher_p = if agg.case_total_dp > 0 && agg.ctrl_total_dp > 0 {
             let case_ref = agg.case_total_dp.saturating_sub(agg.case_total_alt);
             let ctrl_ref = agg.ctrl_total_dp.saturating_sub(agg.ctrl_total_alt);
-            fisher_exact_2x2(agg.case_total_alt, case_ref, agg.ctrl_total_alt, ctrl_ref)
+            Some(fisher_exact_2x2(
+                agg.case_total_alt,
+                case_ref,
+                agg.ctrl_total_alt,
+                ctrl_ref,
+            ))
         } else {
-            1.0
+            None
         };
         let case_gene_mean_tpm = lookup_group_gene_tpm(&case_reps, any_case_tpm, &agg.gene);
         let ctrl_gene_mean_tpm = lookup_group_gene_tpm(&ctrl_reps, any_ctrl_tpm, &agg.gene);
@@ -1305,7 +1313,7 @@ pub fn compare_posthoc_replicates(
         } else if case_reps_pass >= min_case_reps
             && ctrl_reps_any >= 1
             && delta_vaf >= cfg.min_delta_vaf
-            && fisher_p <= cfg.max_fisher_p
+            && fisher_p.is_some_and(|p| p <= cfg.max_fisher_p)
         {
             PosthocVariantClass::ClonalExpansion
         } else if ctrl_reps_pass >= min_ctrl_reps && case_reps_any == 0 {
@@ -1316,7 +1324,7 @@ pub fn compare_posthoc_replicates(
             }
         } else if ctrl_reps_pass >= min_ctrl_reps
             && delta_vaf <= -cfg.min_delta_vaf
-            && fisher_p <= cfg.max_fisher_p
+            && fisher_p.is_some_and(|p| p <= cfg.max_fisher_p)
         {
             PosthocVariantClass::LostOrDepleted
         } else {
@@ -1348,7 +1356,7 @@ pub fn compare_posthoc_replicates(
             ctrl_total_dp: agg.ctrl_total_dp,
             ctrl_total_alt: agg.ctrl_total_alt,
             fisher_p,
-            q_value: 1.0,
+            q_value: None,
             best_qual: agg.best_qual,
             gene: agg.gene,
             transcript: agg.transcript,
@@ -1361,10 +1369,18 @@ pub fn compare_posthoc_replicates(
             ctrl_gene_mean_tpm,
         });
     }
-    let var_pvals: Vec<f64> = variants.iter().map(|v| v.fisher_p).collect();
-    let var_qvals = bh_adjust(&var_pvals);
-    for (v, q) in variants.iter_mut().zip(var_qvals) {
-        v.q_value = q;
+    let tested_indices: Vec<usize> = variants
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.fisher_p.map(|_| i))
+        .collect();
+    let tested_pvals: Vec<f64> = tested_indices
+        .iter()
+        .map(|&i| variants[i].fisher_p.unwrap())
+        .collect();
+    let tested_qvals = bh_adjust(&tested_pvals);
+    for (idx_v, q) in tested_indices.into_iter().zip(tested_qvals) {
+        variants[idx_v].q_value = Some(q);
     }
     variants.sort_unstable_by(|a, b| {
         a.class
@@ -1372,7 +1388,11 @@ pub fn compare_posthoc_replicates(
             .cmp(&b.class.sort_rank())
             .then_with(|| b.case_reps_pass.cmp(&a.case_reps_pass))
             .then_with(|| b.delta_vaf.abs().total_cmp(&a.delta_vaf.abs()))
-            .then_with(|| a.fisher_p.total_cmp(&b.fisher_p))
+            .then_with(|| {
+                a.fisher_p
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.fisher_p.unwrap_or(f64::INFINITY))
+            })
             .then_with(|| a.chrom.cmp(&b.chrom))
             .then_with(|| a.pos.cmp(&b.pos))
             .then_with(|| a.ref_seq.cmp(&b.ref_seq))
@@ -1924,6 +1944,14 @@ pub fn write_posthoc_compare_variants_tsv_gz(
         "Chrom\tPos\tRef\tAlt\tType\tCompare_Class\tBest_Filter\tBest_Status\tCase_Reps_Pass\tCase_Reps_Any\tControl_Reps_Pass\tControl_Reps_Any\tCase_Mean_VAF\tCase_Present_Mean_VAF\tControl_Mean_VAF\tControl_Present_Mean_VAF\tDelta_VAF\tCase_Total_DP\tCase_Total_ALT\tControl_Total_DP\tControl_Total_ALT\tFisher_P\tQ_Value\tBest_QUAL\tGene\tTranscript\tConsequence\tProtein_Change\tNMD_Status\tHotspot\tgnomAD_AF\tCase_Gene_Mean_TPM\tControl_Gene_Mean_TPM"
     )?;
     for v in rows {
+        let fp = v
+            .fisher_p
+            .map(|p| format!("{p:.3e}"))
+            .unwrap_or_else(|| "NA".to_owned());
+        let qv = v
+            .q_value
+            .map(|q| format!("{q:.3e}"))
+            .unwrap_or_else(|| "NA".to_owned());
         let c_tpm = v
             .case_gene_mean_tpm
             .map(|t| format!("{t:.2}"))
@@ -1934,7 +1962,7 @@ pub fn write_posthoc_compare_variants_tsv_gz(
             .unwrap_or_else(|| "NA".to_owned());
         writeln!(
             w,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}/{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:+.4}\t{}\t{}\t{}\t{}\t{:.3e}\t{:.3e}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}/{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:+.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             v.chrom,
             v.pos,
             v.ref_seq,
@@ -1960,8 +1988,8 @@ pub fn write_posthoc_compare_variants_tsv_gz(
             v.case_total_alt,
             v.ctrl_total_dp,
             v.ctrl_total_alt,
-            v.fisher_p,
-            v.q_value,
+            fp,
+            qv,
             v.best_qual,
             if v.gene.is_empty() { "." } else { &v.gene },
             if v.transcript.is_empty() { "." } else { &v.transcript },
@@ -2258,9 +2286,14 @@ mod tests {
         let find_v = |pos: u32| res.variants.iter().find(|v| v.pos == pos).unwrap();
         assert_eq!(find_v(5000).class, PosthocVariantClass::PutativeAcquired);
         assert_eq!(find_v(5000).case_reps_pass, 3);
+        assert_eq!(find_v(5000).fisher_p, None);
+        assert_eq!(find_v(5000).q_value, None);
         assert_eq!(find_v(6000).class, PosthocVariantClass::ControlGeneUnexpressed);
+        assert_eq!(find_v(6000).q_value, None);
         assert_eq!(find_v(7000).class, PosthocVariantClass::SingleRepCase);
         assert_eq!(find_v(8000).class, PosthocVariantClass::ClonalExpansion);
+        assert!(find_v(8000).fisher_p.is_some_and(|p| p < 1e-6));
+        assert!(find_v(8000).q_value.is_some_and(|q| q < 1e-6));
 
         assert_eq!(res.fusions.len(), 1);
         assert_eq!(res.fusions[0].compare_class, "Acquired_Fusion");
