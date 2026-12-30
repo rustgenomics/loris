@@ -1153,8 +1153,17 @@ pub fn call_ase<A: AlleleObsStore>(
 
 /// Write tabix-indexable BGZF SNP-level ASE table (`<prefix>.ase.snps.tsv.gz`).
 pub fn write_ase_snps_tsv_gz(path: &Path, res: &AseResult) -> Result<()> {
+    write_ase_snps_tsv_gz_with_compression(path, res, Compression::fast())
+}
+
+/// Write tabix-indexable BGZF SNP-level ASE table (`<prefix>.ase.snps.tsv.gz`) with configurable compression.
+pub fn write_ase_snps_tsv_gz_with_compression(
+    path: &Path,
+    res: &AseResult,
+    compression: Compression,
+) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
+    let mut w = BgzfWriter::new(BufWriter::new(f), compression);
     writeln!(
         w,
         "Chrom\tPos\tRef\tAlt\tGene_ID\tGene_Name\tRef_Count\tAlt_Count\tDP\tAlt_Frac\tLog2_Alt_Ref\tLRT\tPvalue\tFDR\tMasked_Region"
@@ -1186,8 +1195,17 @@ pub fn write_ase_snps_tsv_gz(path: &Path, res: &AseResult) -> Result<()> {
 
 /// Write tabix-indexable BGZF gene-level ASE summary table (`<prefix>.ase.genes.tsv.gz`).
 pub fn write_ase_genes_tsv_gz(path: &Path, res: &AseResult) -> Result<()> {
+    write_ase_genes_tsv_gz_with_compression(path, res, Compression::fast())
+}
+
+/// Write tabix-indexable BGZF gene-level ASE summary table (`<prefix>.ase.genes.tsv.gz`) with configurable compression.
+pub fn write_ase_genes_tsv_gz_with_compression(
+    path: &Path,
+    res: &AseResult,
+    compression: Compression,
+) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
+    let mut w = BgzfWriter::new(BufWriter::new(f), compression);
     writeln!(
         w,
         "Chrom\tGene_ID\tGene_Name\tNum_SNPs\tTotal_DP\tMean_Abs_Dev\tMax_Abs_Dev\tCombined_LRT\tPvalue\tFDR\tSignificant"

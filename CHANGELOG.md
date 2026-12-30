@@ -4,6 +4,15 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - 2026-12-30
+
+### Added & Improved
+- **Atlas-scale output compaction flags on `loris profile` (100% opt-in, defaults unchanged):**
+  - `--gzip-level <0..=9>` (default `1` = fast, validated `<= 9`): applies `Compression::new(gzip_level)` across all 6 Loris-owned BGZF writers (`.variants.tsv.gz`, `.variants.vcf.gz`, `.ase.snps.tsv.gz`, `.ase.genes.tsv.gz`, `.cis_splice.tsv.gz`, `.gene.tpm.tsv.gz`, plus panel-free `.fp_sites.tsv.gz` fallback) and forwards `gzip_level` into `QuantConfig::gzip_level` when `--emit-langur-quant` is set.
+  - `--compact-psi`, `--no-jnc`, and `--no-isoform-tpm` (require `--emit-langur-quant`): forwarded directly into `langur-core 1.8.10`'s `QuantConfig` to emit `.` placeholders for `.psi.gz` columns 12–14 (`Inc_Paths`, `Exc_Paths`, `Edges`) while keeping the exact 15-column lockstep schema, and optionally skip `.jnc.gz` and `.isoform.tpm.gz`.
+  - `--variants-filter <all|pass|non-germline|somatic-pass>` (default `all`): typed serialization-time filter on `VariantCall::is_pass()` and `VariantStatus::{LikelyGermline, RnaEdit}` (`somatic-pass` retains `Somatic_Hotspot`, `Low_VAF_NMD_Rescue`, `Putative_Somatic_Truncating`, `Somatic_Matched`, and `Unclassified_Rare` PASS calls while preserving `.qc.tsv` summary counts identically across all modes).
+- **Dependencies:** Upgraded `langur-core` to `1.8.10` (`default-features = false`) and switched `flate2` to pure-Rust SIMD `zlib-rs` (`features = ["zlib-rs", "runtime_detection"]`).
+
 ## [0.5.3] - 2026-12-27
 
 ### Added & Improved

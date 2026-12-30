@@ -432,6 +432,26 @@ pub fn write_fp_sites_tsv_gz_with_panel<A: AlleleObsStore, P: FingerprintPanel>(
     profile: &ProfileResult<A>,
     min_dp: u32,
 ) -> Result<usize> {
+    write_fp_sites_tsv_gz_with_panel_compression(
+        path,
+        idx,
+        panel,
+        profile,
+        min_dp,
+        Compression::fast(),
+    )
+}
+
+/// Emit `<prefix>.fp_sites.tsv.gz` with configurable BGZF compression on the panel-free fallback path
+/// (panel-backed emission delegates directly to `genomics_qc::fingerprint::write_fp_sites_tsv_gz`).
+pub fn write_fp_sites_tsv_gz_with_panel_compression<A: AlleleObsStore, P: FingerprintPanel>(
+    path: &Path,
+    idx: &MmapIndex,
+    panel: Option<&P>,
+    profile: &ProfileResult<A>,
+    min_dp: u32,
+    compression: Compression,
+) -> Result<usize> {
     if let Some(p) = panel.filter(|p| p.num_snps() > 0) {
         let site_counts = to_site_counts(&profile.fp_counts);
         return Ok(genomics_qc::fingerprint::write_fp_sites_tsv_gz(
@@ -446,7 +466,7 @@ pub fn write_fp_sites_tsv_gz_with_panel<A: AlleleObsStore, P: FingerprintPanel>(
         path: path.to_path_buf(),
         source,
     })?;
-    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
+    let mut w = BgzfWriter::new(BufWriter::new(f), compression);
     writeln!(w, "Chrom\tPos\tGT\tVAF\tDP")?;
     let mut written = 0usize;
 

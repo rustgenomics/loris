@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use flate2::read::MultiGzDecoder;
 use flate2::Compression;
 use langur_core::align::StrandMode;
@@ -11,10 +11,13 @@ use langur_core::index::MmapIndex;
 use langur_core::io::QuantConfig;
 use langur_core::quant::ApaConfig;
 use loris_core::align_filter::DecoyNodeMask;
-use loris_core::ase::{call_ase, write_ase_genes_tsv_gz, write_ase_snps_tsv_gz, AseConfig};
+use loris_core::ase::{
+    call_ase, write_ase_genes_tsv_gz_with_compression, write_ase_snps_tsv_gz_with_compression,
+    AseConfig,
+};
 use loris_core::cis_splice::{
-    call_cis_splice_variants, call_cis_splice_variants_with_jnc, write_cis_splice_tsv_gz,
-    CisSpliceConfig,
+    call_cis_splice_variants, call_cis_splice_variants_with_jnc,
+    write_cis_splice_tsv_gz_with_compression, CisSpliceConfig,
 };
 use loris_core::cnv::{
     call_cnv_and_amplicons, write_cnv_amplicons_tsv, write_cnv_arms_tsv, write_cnv_segments_tsv,
@@ -29,7 +32,7 @@ use loris_core::fingerprint::{
     builtin_depmap_panel, compute_cohort_pairwise_kinship, discover_cohort_samples,
     fingerprint_sample, fingerprint_sample_builtin, infer_genetic_sex, rna_seq_fingerprint_config,
     run_cohort_qc, scan_fastq_qc, write_fastq_qc_outputs, write_fingerprint_tsv,
-    write_fp_sites_tsv_gz, write_fp_sites_tsv_gz_with_panel, write_kinship_tsv, CohortQcConfig,
+    write_fp_sites_tsv_gz_with_panel_compression, write_kinship_tsv, CohortQcConfig,
     FastqQcConfig, FastqQcExternalPanels, FastqQcInput, FingerprintPanel, QcAssayMode,
     SampleFingerprintReport, SampleGenotypeVector, SampleGenotypeVectorExt, SexQcReport,
 };
@@ -56,8 +59,9 @@ use loris_core::pileup::{
     ProfileResult, TrackedSiteIndex,
 };
 use loris_core::variants::{
-    extract_variant_candidates, finalize_variant_candidates, write_variants_tsv_gz,
-    write_variants_vcf_gz, StagedVariantCandidates, VariantCallConfig, VariantSiteSet,
+    extract_variant_candidates, finalize_variant_candidates, write_variants_tsv_gz_with_options,
+    write_variants_vcf_gz_with_options, StagedVariantCandidates, VariantCallConfig, VariantSiteSet,
+    VariantsFilter,
 };
 use loris_core::xeno::{build_xeno_file, XenoFilterIndex};
 use loris_core::{LorisError, Result};
@@ -82,6 +86,30 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliVariantsFilter {
+    /// Emit all candidate rows (default).
+    All,
+    /// Emit only PASS variants (`Filter == "PASS"`).
+    Pass,
+    /// Exclude germline (`Likely_Germline`) and RNA editing (`RNA_Edit`) rows.
+    NonGermline,
+    /// Emit only PASS non-germline, non-editing variants (retains hotspots, NMD rescue, and somatic/CRISPR indels).
+    SomaticPass,
+}
+
+impl From<CliVariantsFilter> for VariantsFilter {
+    #[inline]
+    fn from(v: CliVariantsFilter) -> Self {
+        match v {
+            CliVariantsFilter::All => VariantsFilter::All,
+            CliVariantsFilter::Pass => VariantsFilter::Pass,
+            CliVariantsFilter::NonGermline => VariantsFilter::NonGermline,
+            CliVariantsFilter::SomaticPass => VariantsFilter::SomaticPass,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -341,6 +369,24 @@ enum Commands {
         /// serialization and BGZF compression on large cohorts).
         #[arg(long = "no-vcf", default_value_t = false)]
         no_vcf: bool,
+        /// BGZF gzip compression level (`0..=9`; default `1` = fast) applied to Loris-owned `.gz`
+        /// outputs and forwarded to Langur when `--emit-langur-quant` is set.
+        #[arg(long = "gzip-level", default_value_t = 1)]
+        gzip_level: u32,
+        /// Emit `.` placeholders for `.psi.gz` columns 12–14 (`Inc_Paths`, `Exc_Paths`, `Edges`)
+        /// on expressed events while preserving the exact 15-column lockstep schema (requires `--emit-langur-quant`).
+        #[arg(long = "compact-psi", default_value_t = false, requires = "emit_langur_quant")]
+        compact_psi: bool,
+        /// Skip writing `<q_prefix>.jnc.gz` when `--emit-langur-quant` is set.
+        #[arg(long = "no-jnc", default_value_t = false, requires = "emit_langur_quant")]
+        no_jnc: bool,
+        /// Skip writing `<q_prefix>.isoform.tpm.gz` when `--emit-langur-quant` is set.
+        #[arg(long = "no-isoform-tpm", default_value_t = false, requires = "emit_langur_quant")]
+        no_isoform_tpm: bool,
+        /// Row-level filter applied when serializing `.variants.{tsv,vcf}.gz` (default `all`;
+        /// `.qc.tsv` summary counts remain unchanged across all modes).
+        #[arg(long = "variants-filter", value_enum, default_value_t = CliVariantsFilter::All)]
+        variants_filter: CliVariantsFilter,
         /// Optional external 3'-UTR PAS BED/TSV file (e.g., PolyASite 2.0) overriding the default
         /// GTF-derived `.lidx` PAS sites for Langur APA quantification (requires `--emit-langur-quant`).
         #[arg(long = "apa-bed", alias = "pas", conflicts_with = "no_apa")]
@@ -686,9 +732,10 @@ fn write_gene_tpm_tsv_gz(
     tpm_path: &Path,
     idx: &MmapIndex,
     profile: &ProfileResult<CompactAlleleObsMap>,
+    compression: Compression,
 ) -> Result<()> {
     let f = File::create(tpm_path)?;
-    let mut w = BgzfWriter::new(f, Compression::fast());
+    let mut w = BgzfWriter::new(f, compression);
     writeln!(w, "Gene_ID\tGene_Name\tChrom\tStrand\tCounts\tTPM")?;
     let chroms = idx.chroms();
     for (gid, g) in idx.genes().iter().enumerate() {
@@ -756,6 +803,7 @@ fn run_non_orf_tail_outputs(
     var_cfg: &VariantCallConfig,
     builtin_qc: BuiltinQcMode,
     write_gene_tpm: bool,
+    gz_compression: Compression,
     split_parallel: bool,
 ) -> Result<NonOrfTailSummary> {
     let use_builtin = ann.is_none() && builtin_qc == BuiltinQcMode::AutoBuiltin;
@@ -834,7 +882,7 @@ fn run_non_orf_tail_outputs(
             call_cis_splice_variants(idx, profile, &CisSpliceConfig::default())
         };
         let cis_path = PathBuf::from(format!("{}.cis_splice.tsv.gz", out_prefix.display()));
-        write_cis_splice_tsv_gz(&cis_path, &cis_calls)?;
+        write_cis_splice_tsv_gz_with_compression(&cis_path, &cis_calls, gz_compression)?;
         let cis_calls_len = cis_calls.len();
         let sig_cis_hits = cis_calls.iter().filter(|c| c.significant).count();
         Ok((cis_calls_len, sig_cis_hits))
@@ -845,7 +893,7 @@ fn run_non_orf_tail_outputs(
             return Ok(());
         }
         let tpm_path = PathBuf::from(format!("{}.gene.tpm.tsv.gz", out_prefix.display()));
-        write_gene_tpm_tsv_gz(&tpm_path, idx, profile)
+        write_gene_tpm_tsv_gz(&tpm_path, idx, profile, gz_compression)
     };
 
     let run_fp = || -> Result<(VariantCallConfig, Option<SampleFingerprintReport>, Option<SexQcReport>)> {
@@ -854,17 +902,25 @@ fn run_non_orf_tail_outputs(
         let (fp_rep_opt, sex_opt) = if let Some(a) = ann {
             let fp = fingerprint_sample(idx, a, profile, &rna_seq_fingerprint_config());
             eff_var_cfg.sample_contam_alpha = fp.ref_free_contam.estimated_alpha;
-            write_fp_sites_tsv_gz(&fp_sites_path, idx, Some(a), profile, 10)?;
+            write_fp_sites_tsv_gz_with_panel_compression(
+                &fp_sites_path,
+                idx,
+                Some(a),
+                profile,
+                10,
+                gz_compression,
+            )?;
             (Some(fp), None)
         } else if use_builtin {
             let fp = fingerprint_sample_builtin(idx, profile, &rna_seq_fingerprint_config());
             eff_var_cfg.sample_contam_alpha = fp.ref_free_contam.estimated_alpha;
-            write_fp_sites_tsv_gz_with_panel(
+            write_fp_sites_tsv_gz_with_panel_compression(
                 &fp_sites_path,
                 idx,
                 Some(builtin_depmap_panel()),
                 profile,
                 10,
+                gz_compression,
             )?;
             (Some(fp), None)
         } else {
@@ -881,14 +937,14 @@ fn run_non_orf_tail_outputs(
         let write_ase = || -> Result<()> {
             if split_parallel {
                 let (s_res, g_res) = rayon::join(
-                    || write_ase_snps_tsv_gz(&ase_snps_path, &ase_res),
-                    || write_ase_genes_tsv_gz(&ase_genes_path, &ase_res),
+                    || write_ase_snps_tsv_gz_with_compression(&ase_snps_path, &ase_res, gz_compression),
+                    || write_ase_genes_tsv_gz_with_compression(&ase_genes_path, &ase_res, gz_compression),
                 );
                 s_res?;
                 g_res?;
             } else {
-                write_ase_snps_tsv_gz(&ase_snps_path, &ase_res)?;
-                write_ase_genes_tsv_gz(&ase_genes_path, &ase_res)?;
+                write_ase_snps_tsv_gz_with_compression(&ase_snps_path, &ase_res, gz_compression)?;
+                write_ase_genes_tsv_gz_with_compression(&ase_genes_path, &ase_res, gz_compression)?;
             }
             Ok(())
         };
@@ -1114,6 +1170,7 @@ fn stage_non_orf_profile_outputs(
                     var_cfg,
                     BuiltinQcMode::Disabled,
                     true,
+                    Compression::fast(),
                     true,
                 )
             },
@@ -1140,6 +1197,7 @@ fn stage_non_orf_profile_outputs(
             var_cfg,
             BuiltinQcMode::Disabled,
             true,
+            Compression::fast(),
             false,
         );
         ((sf, sv), tr)
@@ -1162,6 +1220,7 @@ fn stage_non_orf_profile_outputs(
 
 /// Complete ORF annotation for staged variants and fusions, and emit `.variants.*`,
 /// `.fusions.tsv`, `.qc.tsv`, and `.fingerprint.tsv`.
+#[allow(clippy::too_many_arguments)]
 fn finish_orf_profile_outputs(
     out_prefix: &Path,
     sample_name_override: Option<&str>,
@@ -1169,6 +1228,8 @@ fn finish_orf_profile_outputs(
     orf: Option<&OrfAnnotator>,
     staged: StagedProfileOutputs,
     write_vcf: bool,
+    variants_filter: VariantsFilter,
+    gz_compression: Compression,
 ) -> Result<(CohortSampleSummary, String)> {
     let StagedProfileOutputs {
         metrics,
@@ -1212,10 +1273,24 @@ fn finish_orf_profile_outputs(
     let ((tsv_res, vcf_res), fusion_res) = rayon::join(
         || {
             rayon::join(
-                || write_variants_tsv_gz(&tsv_path, &calls),
+                || {
+                    write_variants_tsv_gz_with_options(
+                        &tsv_path,
+                        &calls,
+                        variants_filter,
+                        gz_compression,
+                    )
+                },
                 || {
                     if write_vcf {
-                        write_variants_vcf_gz(&vcf_path, sample_name, idx, &calls)
+                        write_variants_vcf_gz_with_options(
+                            &vcf_path,
+                            sample_name,
+                            idx,
+                            &calls,
+                            variants_filter,
+                            gz_compression,
+                        )
                     } else {
                         Ok(())
                     }
@@ -1498,7 +1573,16 @@ fn write_profile_outputs(
         var_cfg,
         false,
     )?;
-    finish_orf_profile_outputs(out_prefix, sample_name_override, idx, orf, staged, true)
+    finish_orf_profile_outputs(
+        out_prefix,
+        sample_name_override,
+        idx,
+        orf,
+        staged,
+        true,
+        VariantsFilter::All,
+        Compression::fast(),
+    )
 }
 
 fn write_cohort_summary_tsv(path: &Path, summaries: &[CohortSampleSummary]) -> Result<()> {
@@ -1917,6 +2001,11 @@ fn run(cli: Cli) -> Result<()> {
             xeno_filter,
             emit_langur_quant,
             no_vcf,
+            gzip_level,
+            compact_psi,
+            no_jnc,
+            no_isoform_tpm,
+            variants_filter,
             apa_bed,
             no_apa,
             no_biascorrect,
@@ -1946,6 +2035,13 @@ fn run(cli: Cli) -> Result<()> {
                     "invalid alignment margins (--paralog-margin={paralog_margin}, --decoy-margin={decoy_margin}; expected >= 0)"
                 )));
             }
+            if gzip_level > 9 {
+                return Err(LorisError::InvalidParam(format!(
+                    "invalid --gzip-level {gzip_level} (expected 0..=9)"
+                )));
+            }
+            let gz_compression = Compression::new(gzip_level);
+            let eff_variants_filter: VariantsFilter = variants_filter.into();
             let strand_mode = StrandMode::parse_keyword(&stranded).ok_or_else(|| {
                 LorisError::InvalidParam(format!(
                     "invalid --stranded value '{stranded}' (expected auto|fr|rf|unstranded)"
@@ -2070,6 +2166,10 @@ fn run(cli: Cli) -> Result<()> {
                     out_prefix: q_prefix,
                     index_label: index.display().to_string(),
                     bias_correct: !no_biascorrect,
+                    gzip_level,
+                    compact_psi,
+                    emit_jnc: !no_jnc,
+                    emit_isoform_tpm: !no_isoform_tpm,
                     ..QuantConfig::default()
                 };
                 qcfg.align.strand_mode = strand_mode;
@@ -2198,6 +2298,7 @@ fn run(cli: Cli) -> Result<()> {
                                 var_cfg_ref,
                                 builtin_qc,
                                 write_gene_tpm,
+                                gz_compression,
                                 split_tail,
                             );
                             drop_profile_parallel(profile);
@@ -2232,6 +2333,7 @@ fn run(cli: Cli) -> Result<()> {
                         &var_cfg,
                         builtin_qc,
                         write_gene_tpm,
+                        gz_compression,
                         false,
                     );
                     drop_profile_parallel(profile);
@@ -2261,6 +2363,7 @@ fn run(cli: Cli) -> Result<()> {
                     &var_cfg,
                     builtin_qc,
                     write_gene_tpm,
+                    gz_compression,
                     split_tail,
                 );
                 drop_profile_parallel(profile);
@@ -2279,6 +2382,8 @@ fn run(cli: Cli) -> Result<()> {
                 orf_opt.as_ref(),
                 staged,
                 write_vcf,
+                eff_variants_filter,
+                gz_compression,
             )?;
             drop(orf_opt);
             eprintln!(

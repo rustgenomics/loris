@@ -1366,15 +1366,70 @@ pub fn call_variants<A: AlleleObsStore>(
     finalize_variant_candidates(idx, staged, orf, cfg)
 }
 
+/// Row-level emission filter for `.variants.tsv.gz` and `.variants.vcf.gz` (`--variants-filter`).
+///
+/// Always applied strictly at serialization time so `.qc.tsv` summary counts (`PASS_SNVs`,
+/// `PASS_Indels`, `Emitted_Variants`) remain invariant across filter modes.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum VariantsFilter {
+    /// Emit all candidate rows (default, 100% backward-compatible).
+    #[default]
+    All,
+    /// Emit only rows passing all filters (`call.is_pass()`).
+    Pass,
+    /// Exclude germline (`VariantStatus::LikelyGermline`) and RNA editing (`VariantStatus::RnaEdit`)
+    /// rows while retaining `PASS` somatic/rare calls and non-editing filtered candidates.
+    NonGermline,
+    /// Emit only `PASS` non-germline, non-editing variants (`call.is_pass()` and not
+    /// `LikelyGermline` or `RnaEdit`), preserving `Somatic_Hotspot`, `Low_VAF_NMD_Rescue`,
+    /// `Putative_Somatic_Truncating`, `Somatic_Matched`, and `Unclassified_Rare` calls.
+    SomaticPass,
+}
+
+impl VariantsFilter {
+    /// Returns `true` if `call` should be serialized under this filter mode.
+    #[inline]
+    pub fn matches(self, call: &VariantCall) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pass => call.is_pass(),
+            Self::NonGermline => {
+                !matches!(
+                    call.status,
+                    VariantStatus::LikelyGermline | VariantStatus::RnaEdit
+                )
+            }
+            Self::SomaticPass => {
+                call.is_pass()
+                    && !matches!(
+                        call.status,
+                        VariantStatus::LikelyGermline | VariantStatus::RnaEdit
+                    )
+            }
+        }
+    }
+}
+
 /// Write tabix-indexable BGZF annotated TSV (`<prefix>.variants.tsv.gz`).
 pub fn write_variants_tsv_gz(path: &Path, calls: &[VariantCall]) -> Result<()> {
+    write_variants_tsv_gz_with_options(path, calls, VariantsFilter::All, Compression::fast())
+}
+
+/// Write tabix-indexable BGZF annotated TSV (`<prefix>.variants.tsv.gz`) with configurable
+/// row filter and BGZF compression level.
+pub fn write_variants_tsv_gz_with_options(
+    path: &Path,
+    calls: &[VariantCall],
+    filter: VariantsFilter,
+    compression: Compression,
+) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
+    let mut w = BgzfWriter::new(BufWriter::new(f), compression);
     writeln!(
         w,
         "Chrom\tPos\tRef\tAlt\tType\tDP\tAlt_Count\tVAF\tQUAL\tFilter\tStatus\tGene\tTranscript\tConsequence\tProtein_Change\tNMD_Sensitive\tNMD_Escape\tAlt_Fwd\tAlt_Rev\tMean_BQ\tMean_End_Dist\tUnique_Starts\tHomopolymer_Len\tOverlap_Gene_Tie\tgnomAD_AF\tREDIportal\tHotspot"
     )?;
-    for c in calls {
+    for c in calls.iter().filter(|c| filter.matches(c)) {
         writeln!(
             w,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -1420,8 +1475,28 @@ pub fn write_variants_vcf_gz(
     idx: &MmapIndex,
     calls: &[VariantCall],
 ) -> Result<()> {
+    write_variants_vcf_gz_with_options(
+        path,
+        sample_name,
+        idx,
+        calls,
+        VariantsFilter::All,
+        Compression::fast(),
+    )
+}
+
+/// Write tabix-indexable BGZF VCF v4.2 (`<prefix>.variants.vcf.gz`) with configurable
+/// row filter and BGZF compression level.
+pub fn write_variants_vcf_gz_with_options(
+    path: &Path,
+    sample_name: &str,
+    idx: &MmapIndex,
+    calls: &[VariantCall],
+    filter: VariantsFilter,
+    compression: Compression,
+) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
+    let mut w = BgzfWriter::new(BufWriter::new(f), compression);
     writeln!(w, "##fileformat=VCFv4.2")?;
     writeln!(w, "##source=Loris")?;
     for c in idx.chroms() {
@@ -1465,7 +1540,7 @@ pub fn write_variants_vcf_gz(
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_name}"
     )?;
 
-    for c in calls {
+    for c in calls.iter().filter(|c| filter.matches(c)) {
         let nmd_esc_vcf = c.orf.nmd_escape.as_str().replace(';', ",");
         let mut info = format!(
             "STATUS={};GENE={};CSQ={};PROT={};NMD_ESCAPE={}",
@@ -1502,4 +1577,95 @@ pub fn write_variants_vcf_gz(
     }
     w.finish()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod variants_filter_tests {
+    use super::*;
+    use crate::orf::{CodingConsequence, NmdEscape, VariantOrfAnnotation};
+
+    fn dummy_call(
+        is_indel: bool,
+        filters: Vec<&'static str>,
+        status: VariantStatus,
+        hotspot_label: Option<&str>,
+    ) -> VariantCall {
+        VariantCall {
+            chrom: "chr1".to_owned(),
+            chrom_id: 0,
+            pos: 100,
+            ref_seq: "A".to_owned(),
+            alt_seq: if is_indel { "AT".to_owned() } else { "G".to_owned() },
+            is_indel,
+            dp: 50,
+            ref_count: 25,
+            alt_count: 25,
+            vaf: 0.5,
+            qual: 120.0,
+            alt_fwd: 12,
+            alt_rev: 13,
+            mean_bq: 35.0,
+            mean_end_dist: 40.0,
+            unique_starts: 20,
+            homopolymer_len: 1,
+            overlapping_gene_tie: false,
+            gnomad_af: None,
+            is_redi_edit: status == VariantStatus::RnaEdit,
+            hotspot_label: hotspot_label.map(str::to_owned),
+            orf: VariantOrfAnnotation {
+                gene_name: "TP53".to_owned(),
+                transcript_id: "T1".to_owned(),
+                consequence: CodingConsequence::Missense,
+                hgvsc: "c.524G>A".to_owned(),
+                hgvsp: "p.R175H".to_owned(),
+                is_nmd_sensitive: false,
+                nmd_escape: NmdEscape::None,
+            },
+            filters,
+            status,
+        }
+    }
+
+    #[test]
+    fn variants_filter_tiers_preserve_hotspots_nmd_rescue_and_crispr_indels() {
+        let hotspot = dummy_call(false, vec![], VariantStatus::SomaticHotspot, Some("Known_Hotspot"));
+        let nmd_rescue = dummy_call(false, vec![], VariantStatus::LowVafNmdRescue, None);
+        let crispr_indel = dummy_call(true, vec![], VariantStatus::PutativeSomaticTruncating, None);
+        let somatic_matched = dummy_call(false, vec![], VariantStatus::SomaticMatched, None);
+        let rare_pass = dummy_call(false, vec![], VariantStatus::UnclassifiedRare, None);
+        let gnomad_pass = dummy_call(false, vec![], VariantStatus::LikelyGermline, None);
+        let normal_germ = dummy_call(false, vec!["GERMLINE_NORMAL"], VariantStatus::LikelyGermline, None);
+        let rna_edit = dummy_call(false, vec!["RNA_EDIT"], VariantStatus::RnaEdit, None);
+        let adar_edit = dummy_call(false, vec!["RNA_EDIT_CLUSTER"], VariantStatus::RnaEdit, None);
+        let artifact = dummy_call(false, vec!["LOW_ALT"], VariantStatus::FilteredArtifact, None);
+
+        // `all`: retains every row
+        for c in [&hotspot, &nmd_rescue, &crispr_indel, &somatic_matched, &rare_pass, &gnomad_pass, &normal_germ, &rna_edit, &adar_edit, &artifact] {
+            assert!(VariantsFilter::All.matches(c));
+        }
+
+        // `pass`: retains PASS rows (including gnomAD PASS germline), drops all filtered rows
+        for c in [&hotspot, &nmd_rescue, &crispr_indel, &somatic_matched, &rare_pass, &gnomad_pass] {
+            assert!(VariantsFilter::Pass.matches(c));
+        }
+        for c in [&normal_germ, &rna_edit, &adar_edit, &artifact] {
+            assert!(!VariantsFilter::Pass.matches(c));
+        }
+
+        // `non-germline`: drops LikelyGermline and RnaEdit, keeps PASS somatic/rare + non-editing artifacts
+        for c in [&hotspot, &nmd_rescue, &crispr_indel, &somatic_matched, &rare_pass, &artifact] {
+            assert!(VariantsFilter::NonGermline.matches(c));
+        }
+        for c in [&gnomad_pass, &normal_germ, &rna_edit, &adar_edit] {
+            assert!(!VariantsFilter::NonGermline.matches(c));
+        }
+
+        // `somatic-pass`: retains PASS non-germline/non-editing (hotspot, NMD rescue, CRISPR indels, matched, rare)
+        for c in [&hotspot, &nmd_rescue, &crispr_indel, &somatic_matched, &rare_pass] {
+            assert!(VariantsFilter::SomaticPass.matches(c));
+        }
+        for c in [&gnomad_pass, &normal_germ, &rna_edit, &adar_edit, &artifact] {
+            assert!(!VariantsFilter::SomaticPass.matches(c));
+        }
+    }
 }

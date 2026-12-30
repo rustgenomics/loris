@@ -143,7 +143,7 @@ sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 2 -Z --no-progres
       -o results/RUN \
       --emit-langur-quant results/RUN_langur
 ```
-*(When `--emit-langur-quant` is set, 3'-UTR APA and 5'-hexamer/GC bias correction run ON by default with exact multi-wave SHA-256 parity across all 6 Langur outputs including `.map.gz` and `-t 1 == -t 4 == -t 8`, and duplicate `<out>.gene.tpm.tsv.gz` output is skipped automatically since Langur writes bias-corrected `<prefix>.gene.tpm.gz`; pass `--apa-bed <BED>` for curated PAS sites, `--no-apa` / `--no-biascorrect` to disable, or `--no-vcf` to skip `.variants.vcf.gz` when consuming `.variants.tsv.gz` in large cohorts.)*
+*(When `--emit-langur-quant` is set, 3'-UTR APA and 5'-hexamer/GC bias correction run ON by default with exact multi-wave SHA-256 parity across all 6 Langur outputs including `.map.gz` and `-t 1 == -t 4 == -t 8`, and duplicate `<out>.gene.tpm.tsv.gz` output is skipped automatically since Langur writes bias-corrected `<prefix>.gene.tpm.gz`; pass `--apa-bed <BED>` for curated PAS sites, `--no-apa` / `--no-biascorrect` to disable, or atlas-scale compaction flags `--gzip-level 6 --compact-psi --no-jnc --no-isoform-tpm --no-vcf --variants-filter somatic-pass`.)*
 
 ### 3. Build an Optional `.gann v1` DB or `.xeno v1` Filter
 `build-db` compiles open-license plain or `.gz` tracks into a canonical `.gann v1` (`GENANN01`) database shared across `loris`, `spurfowl`, and `drongo` (legacy `.lann`/`.sann` DBs remain readable via `-d` and `inspect-db`):

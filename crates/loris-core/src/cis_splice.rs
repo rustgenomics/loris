@@ -1102,8 +1102,18 @@ pub fn call_cis_splice_variants_with_jnc<A: AlleleObsStore, J: JncReachLookup>(
 
 /// Write tabix-indexable BGZF cis-linked splice-altering variant table (`<prefix>.cis_splice.tsv.gz`).
 pub fn write_cis_splice_tsv_gz(path: &Path, calls: &[CisSpliceCall]) -> Result<()> {
+    write_cis_splice_tsv_gz_with_compression(path, calls, Compression::fast())
+}
+
+/// Write tabix-indexable BGZF cis-linked splice-altering variant table (`<prefix>.cis_splice.tsv.gz`)
+/// with configurable BGZF compression level.
+pub fn write_cis_splice_tsv_gz_with_compression(
+    path: &Path,
+    calls: &[CisSpliceCall],
+    compression: Compression,
+) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
+    let mut w = BgzfWriter::new(BufWriter::new(f), compression);
     writeln!(
         w,
         "Chrom\tPos\tRef\tAlt\tGene_ID\tGene_Name\tAnchor_Kind\tJnc1\tJnc2\tRef_J1\tAlt_J1\tRef_J2\tAlt_J2\tPSI_Ref\tPSI_Alt\tDeltaPsi_Cis\tPvalue\tFDR\tSignificant"

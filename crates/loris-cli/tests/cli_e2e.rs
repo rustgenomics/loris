@@ -1752,3 +1752,209 @@ fn cli_no_vcf_emit_langur_quant_tpm_dedup_cohort_fallback_and_determinism() {
         "expected G1 in Langur-fallback cohort_median_baseline.tsv, got:\n{base_txt}"
     );
 }
+
+#[test]
+fn cli_gzip_level_langur_compaction_forwarding_and_variants_filter_determinism() {
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(2026_1230);
+    let mut chrom = rng.random_dna(3000);
+    chrom[900] = b'G';
+    chrom[901] = b'T';
+    chrom[1398] = b'A';
+    chrom[1399] = b'G';
+    let fa_p = dir.path().join("ref.fa");
+    let gtf_p = dir.path().join("ref.gtf");
+    std::fs::write(&fa_p, format!(">chr1\n{}\n", std::str::from_utf8(&chrom).unwrap())).unwrap();
+    std::fs::write(
+        &gtf_p,
+        "chr1\tsim\texon\t501\t900\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n\
+         chr1\tsim\texon\t1401\t1800\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_loris");
+    let lidx_p = dir.path().join("ref.lidx");
+    assert!(Command::new(bin)
+        .args([
+            "-t", "2", "index",
+            "--fasta", fa_p.to_str().unwrap(),
+            "--gtf", gtf_p.to_str().unwrap(),
+            "-o", lidx_p.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let revcomp = |seq: &[u8]| -> Vec<u8> {
+        seq.iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => b'T',
+                b'T' => b'A',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'N',
+            })
+            .collect()
+    };
+    let read_gz = |p: std::path::PathBuf| -> String {
+        let mut s = String::new();
+        MultiGzDecoder::new(std::fs::File::open(p).unwrap())
+            .read_to_string(&mut s)
+            .unwrap();
+        s
+    };
+
+    // Build spliced transcript with:
+    //  - 1 high-confidence PASS SNV at tx[120] (genomic 621, 50% VAF)
+    //  - 1 low-support artifact SNV at tx[170] (only 2 alt reads -> LOW_ALT filtered)
+    let mut tx: Vec<u8> = Vec::new();
+    tx.extend_from_slice(&chrom[500..900]);
+    tx.extend_from_slice(&chrom[1400..1800]);
+    let mut tx_pass = tx.clone();
+    tx_pass[120] = if tx_pass[120] == b'A' { b'G' } else { b'A' };
+    let mut tx_low = tx.clone();
+    tx_low[170] = if tx_low[170] == b'C' { b'T' } else { b'C' };
+
+    let r1_p = dir.path().join("s_R1.fq");
+    let r2_p = dir.path().join("s_R2.fq");
+    let mut r1_buf = String::new();
+    let mut r2_buf = String::new();
+    let qual = "I".repeat(100);
+    for i in 0..60usize {
+        let src = if i < 2 {
+            &tx_low
+        } else if i % 2 == 0 {
+            &tx_pass
+        } else {
+            &tx
+        };
+        let off = 40 + (i % 10) * 5;
+        let f1 = &src[off..off + 100];
+        let f2 = revcomp(&src[off + 150..off + 250]);
+        r1_buf.push_str(&format!("@r{i}/1\n{}\n+\n{qual}\n", std::str::from_utf8(f1).unwrap()));
+        r2_buf.push_str(&format!("@r{i}/2\n{}\n+\n{qual}\n", std::str::from_utf8(&f2).unwrap()));
+    }
+    std::fs::write(&r1_p, &r1_buf).unwrap();
+    std::fs::write(&r2_p, &r2_buf).unwrap();
+
+    // 1. Validate CLI guardrails: --compact-psi without --emit-langur-quant and --gzip-level 10 must fail
+    let bad_cmp = Command::new(bin)
+        .args([
+            "profile", "-x", lidx_p.to_str().unwrap(),
+            "-1", r1_p.to_str().unwrap(), "-2", r2_p.to_str().unwrap(),
+            "--no-qc", "--compact-psi", "-o", dir.path().join("bad1").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_cmp.status.success(), "--compact-psi must require --emit-langur-quant");
+    let bad_gz = Command::new(bin)
+        .args([
+            "profile", "-x", lidx_p.to_str().unwrap(),
+            "-1", r1_p.to_str().unwrap(), "-2", r2_p.to_str().unwrap(),
+            "--no-qc", "--gzip-level", "10", "-o", dir.path().join("bad2").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_gz.status.success(), "--gzip-level 10 must be rejected");
+
+    // 2. Default run (`--variants-filter all`, `--gzip-level 1`) with `--emit-langur-quant`
+    let def_p = dir.path().join("def");
+    assert!(Command::new(bin)
+        .args([
+            "-t", "2", "profile", "-x", lidx_p.to_str().unwrap(),
+            "-1", r1_p.to_str().unwrap(), "-2", r2_p.to_str().unwrap(),
+            "--no-qc", "--sample-name", "S1",
+            "--emit-langur-quant", def_p.to_str().unwrap(),
+            "-o", def_p.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let def_qc = std::fs::read_to_string(dir.path().join("def.qc.tsv")).unwrap();
+    assert!(dir.path().join("def.jnc.gz").exists());
+    assert!(dir.path().join("def.isoform.tpm.gz").exists());
+
+    // 3. Compact run (`--gzip-level 6 --compact-psi --no-jnc --no-isoform-tpm --variants-filter somatic-pass --no-vcf`)
+    //    across -t 1, -t 4, -t 8 -> exact determinism, preserved `.qc.tsv`, omitted `.jnc.gz`/`.isoform.tpm.gz`/`.variants.vcf.gz`,
+    //    and `.psi.gz` cols 12-14 == `.`.
+    for t in ["1", "4", "8"] {
+        let p = dir.path().join(format!("cmp_t{t}"));
+        assert!(Command::new(bin)
+            .args([
+                "-t", t, "profile", "-x", lidx_p.to_str().unwrap(),
+                "-1", r1_p.to_str().unwrap(), "-2", r2_p.to_str().unwrap(),
+                "--no-qc", "--no-vcf", "--sample-name", "S1",
+                "--gzip-level", "6",
+                "--compact-psi", "--no-jnc", "--no-isoform-tpm",
+                "--variants-filter", "somatic-pass",
+                "--emit-langur-quant", p.to_str().unwrap(),
+                "-o", p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(!dir.path().join(format!("cmp_t{t}.jnc.gz")).exists());
+        assert!(!dir.path().join(format!("cmp_t{t}.isoform.tpm.gz")).exists());
+        assert!(!dir.path().join(format!("cmp_t{t}.variants.vcf.gz")).exists());
+        assert!(!dir.path().join(format!("cmp_t{t}.gene.tpm.tsv.gz")).exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(format!("cmp_t{t}.qc.tsv"))).unwrap(),
+            def_qc,
+            "--variants-filter somatic-pass must preserve .qc.tsv summary counts identically"
+        );
+    }
+
+    for ext in [".psi.gz", ".gene.tpm.gz", ".variants.tsv.gz", ".ase.snps.tsv.gz", ".cis_splice.tsv.gz"] {
+        let b1 = std::fs::read(dir.path().join(format!("cmp_t1{ext}"))).unwrap();
+        let b4 = std::fs::read(dir.path().join(format!("cmp_t4{ext}"))).unwrap();
+        let b8 = std::fs::read(dir.path().join(format!("cmp_t8{ext}"))).unwrap();
+        assert_eq!(b1, b4, "determinism mismatch (-t 1 vs -t 4) on {ext}");
+        assert_eq!(b1, b8, "determinism mismatch (-t 1 vs -t 8) on {ext}");
+    }
+
+    // Check compact .psi.gz cols 12-14 are `.` on expressed events & BGZF level-6 valid
+    let psi_txt = read_gz(dir.path().join("cmp_t1.psi.gz"));
+    for (li, line) in psi_txt.lines().enumerate() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 15, "compact .psi.gz line {li} must have 15 columns");
+        if li > 0 && cols[5] != "NA" {
+            assert_eq!(cols[11], ".");
+            assert_eq!(cols[12], ".");
+            assert_eq!(cols[13], ".");
+        }
+    }
+
+    // Check `--variants-filter somatic-pass` emitted only PASS non-germline/non-editing rows
+    let vars_txt = read_gz(dir.path().join("cmp_t1.variants.tsv.gz"));
+    let data_rows: Vec<&str> = vars_txt.lines().skip(1).collect();
+    assert!(!data_rows.is_empty(), "expected PASS somatic/rare SNV under somatic-pass");
+    for row in data_rows {
+        let cols: Vec<&str> = row.split('\t').collect();
+        assert_eq!(cols[9], "PASS", "somatic-pass must only emit PASS rows: {row}");
+        assert_ne!(cols[10], "Likely_Germline");
+        assert_ne!(cols[10], "RNA_Edit");
+    }
+
+    // Verify `--variants-filter pass` and `--variants-filter non-germline` also succeed cleanly
+    for vf in ["pass", "non-germline"] {
+        let p = dir.path().join(format!("vf_{vf}"));
+        assert!(Command::new(bin)
+            .args([
+                "-t", "2", "profile", "-x", lidx_p.to_str().unwrap(),
+                "-1", r1_p.to_str().unwrap(), "-2", r2_p.to_str().unwrap(),
+                "--no-qc", "--sample-name", "S1",
+                "--gzip-level", "6",
+                "--variants-filter", vf,
+                "-o", p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(format!("vf_{vf}.qc.tsv"))).unwrap(),
+            def_qc,
+            "--variants-filter {vf} must preserve .qc.tsv counts"
+        );
+    }
+}

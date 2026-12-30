@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.3"
+version = "0.5.4"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
@@ -22,7 +22,7 @@ flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", 
 genomics-anno = "0.4.5"
 genomics-core = "0.4.5"
 genomics-qc = "0.4.5"
-langur-core = { version = "1.8.7", default-features = false }
+langur-core = { version = "1.8.10", default-features = false }
 memchr = "2.8"
 rayon = "1.10"
 rustc-hash = "2.1"
