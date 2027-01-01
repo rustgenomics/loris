@@ -2,6 +2,11 @@
 
 <img src="docs/figures/loris_logo.png" align="right" width="165" alt="Loris logo" />
 
+[![CI](https://github.com/rustgenomics/loris/actions/workflows/ci.yml/badge.svg)](https://github.com/rustgenomics/loris/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/loris.svg)](https://crates.io/crates/loris)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25722251.svg)](https://doi.org/10.5281/zenodo.25722251)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Single-pass, zero-BAM genomic profiling directly from bulk RNA-seq FASTQs.**
 
 Loris is written in safe Rust (`#![forbid(unsafe_code)]`, zero direct `memmap2`) on top of [Langur](https://github.com/rustgenomics/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/rustgenomics/genomics-rs). It replaces multi-tool `STAR` + `GATK` + `Arriba` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines with one streaming pass—profiling 32.0M `2×150 bp` PE `GM12878` pairs in **`41.60 s`** (`-t 16`, `44.87 s` at `-t 12`) with single-pass CSG-WASP + 8,000-SNP DepMap QC + `--xeno-filter`, ~54.5 s per 64M-pair cancer line (`5.45 min` across 386.5M PE LongBench pairs at `-t 16`), **`1.53 GiB`** dirty footprint (`3.23 GiB` RSS incl. mmap), and **0 GB intermediate BAMs**—with direct stdin piping from `sracha`.
